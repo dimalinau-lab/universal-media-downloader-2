@@ -11,11 +11,36 @@ from qfluentwidgets import (
     SingleDirectionScrollArea, PushButton, PrimaryPushButton,
     FluentIcon, BodyLabel, TitleLabel, SubtitleLabel, CaptionLabel, IconWidget
 )
-import yt_dlp
 from .__version__ import __version__
 from .translation import Translator
 
 logger = logging.getLogger(__name__)
+
+
+def _get_ytdlp_version() -> str:
+    """Fast version lookup without importing 1,000+ yt_dlp extractors."""
+    if 'yt_dlp' in sys.modules:
+        ver = getattr(getattr(sys.modules['yt_dlp'], 'version', None), '__version__', None)
+        if ver:
+            return ver
+    try:
+        import importlib.metadata
+        return importlib.metadata.version('yt-dlp')
+    except Exception:
+        pass
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec('yt_dlp')
+        if spec and spec.origin:
+            ver_path = os.path.join(os.path.dirname(spec.origin), 'version.py')
+            if os.path.isfile(ver_path):
+                with open(ver_path, 'r', encoding='utf-8', errors='ignore') as f:
+                    for line in f:
+                        if line.startswith('__version__'):
+                            return line.split('=', 1)[1].strip().strip('"\'')
+    except Exception:
+        pass
+    return '2026.11.04'
 
 
 class AboutTab(QWidget):
@@ -172,7 +197,7 @@ class AboutTab(QWidget):
         layout.addWidget(line)
 
         # Строки компонентов
-        ytdlp_ver = getattr(yt_dlp.version, '__version__', '2026.11.04')
+        ytdlp_ver = _get_ytdlp_version()
         self.row_ytdlp_lbl, _ = self._add_stat_row(layout, f"v{ytdlp_ver}", status_ok=True)
 
         ffmpeg_ok = bool(hasattr(self.parent_window, 'ffmpeg_path') and self.parent_window.ffmpeg_path and os.path.exists(self.parent_window.ffmpeg_path))

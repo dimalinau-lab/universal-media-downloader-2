@@ -3,15 +3,41 @@ import os
 import re
 from PyQt6.QtWidgets import (QWidget, QHBoxLayout, QVBoxLayout, QLabel, QMenu,
                              QMessageBox, QApplication, QToolTip, QDialog, QGridLayout,
-                             QPushButton)
+                             QPushButton, QToolButton, QProgressBar)
 from PyQt6.QtGui import QAction, QKeySequence, QCursor
 from PyQt6.QtCore import QSize, Qt, pyqtSignal, QRect, QObject, QEvent
-from qfluentwidgets import (TransparentToolButton, FluentIcon, ProgressBar,
-                            StrongBodyLabel, BodyLabel, CaptionLabel,
+from qfluentwidgets import (FluentIcon, StrongBodyLabel, CaptionLabel, BodyLabel,
                             PushButton, PrimaryPushButton, LineEdit,
-                            RoundMenu, Action)
+                            RoundMenu, Action, Theme, isDarkTheme)
 from .download_task import DownloadTask
 from .stream_helper import StreamResolverHelper
+
+_ANSI_RE1 = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)')
+_ANSI_RE2 = re.compile(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+_ERR_PREFIX_RE = re.compile(r'^(?:Ошибка загрузчика:\s*)+(?:ERROR:\s*)+', re.IGNORECASE)
+_DL_ICON_CACHE: dict[bool, dict[str, object]] = {}
+
+
+def _get_dl_icons(is_dark: bool) -> dict[str, object]:
+    cached = _DL_ICON_CACHE.get(is_dark)
+    if cached is not None:
+        return cached
+    theme = Theme.DARK if is_dark else Theme.LIGHT
+    icons = {
+        'copy': FluentIcon.COPY.icon(theme),
+        'play': FluentIcon.PLAY.icon(theme),
+        'download': FluentIcon.DOWNLOAD.icon(theme),
+        'globe': FluentIcon.GLOBE.icon(theme),
+        'history': FluentIcon.HISTORY.icon(theme),
+        'pause': FluentIcon.PAUSE.icon(theme),
+        'folder': FluentIcon.FOLDER.icon(theme),
+        'more': FluentIcon.MORE.icon(theme),
+        'delete': FluentIcon.DELETE.icon(theme),
+        'up': FluentIcon.UP.icon(theme),
+        'down': FluentIcon.DOWN.icon(theme),
+    }
+    _DL_ICON_CACHE[is_dark] = icons
+    return icons
 
 
 logger = logging.getLogger(__name__)
@@ -183,6 +209,8 @@ class DownloadItemWidget(QWidget):
         super().__init__()
         self.task = task
         self.translator = translator
+        self._is_dark = isDarkTheme()
+        self._last_status_prop = None
         self.setObjectName('DownloadItem')
         self.initUI()
         self.connect_signals()
@@ -220,7 +248,7 @@ class DownloadItemWidget(QWidget):
         info_layout = QVBoxLayout()
         info_layout.setSpacing(6)
 
-        self.title_label = StrongBodyLabel(self.task.title)
+        self.title_label = QLabel(self.task.title)
         self.title_label.setObjectName('TitleLabel')
         self.title_label.setWordWrap(True)
 
@@ -229,7 +257,7 @@ class DownloadItemWidget(QWidget):
         url_row.setSpacing(6)
 
         display_url = self.format_display_url(self.task.url)
-        self.url_label = CaptionLabel(display_url)
+        self.url_label = QLabel(display_url)
         self.url_label.setObjectName('UrlLabel')
         self.url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.url_label.setToolTip(self.task.url)
@@ -240,10 +268,21 @@ class DownloadItemWidget(QWidget):
         self._url_copy_filter = UrlCopyFilter(lambda: self.task.url, self.url_label)
         self.url_label.installEventFilter(self._url_copy_filter)
 
-        self.btn_copy_url = TransparentToolButton(FluentIcon.COPY)
-        self.btn_copy_url.setFixedSize(22, 22)
-        self.btn_copy_url.setIconSize(QSize(13, 13))
-        self.btn_copy_url.setToolTip(self.translator.translate('copy_link', 'Копировать ссылку'))
+        icons = _get_dl_icons(self._is_dark)
+
+        def _make_btn(icon_key: str, w: int, h: int, icon_sz: QSize, tip: str = ""):
+            btn = QToolButton(self)
+            btn.setObjectName('CardActionBtn')
+            btn.setAutoRaise(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedSize(w, h)
+            btn.setIconSize(icon_sz)
+            btn.setIcon(icons[icon_key])
+            if tip:
+                btn.setToolTip(tip)
+            return btn
+
+        self.btn_copy_url = _make_btn('copy', 22, 22, QSize(13, 13), self.translator.translate('copy_link', 'Копировать ссылку'))
         self.btn_copy_url.clicked.connect(self.copy_full_url)
 
         self.badge_quality = QPushButton()
@@ -254,7 +293,7 @@ class DownloadItemWidget(QWidget):
         self.badge_quality.clicked.connect(self.show_quality_selection_menu)
         self.badge_quality.hide()
 
-        self.badge_timerange = CaptionLabel()
+        self.badge_timerange = QLabel()
         self.badge_timerange.setObjectName('BadgeTimeRange')
         self.badge_timerange.setCursor(Qt.CursorShape.PointingHandCursor)
         self.badge_timerange.setToolTip("Нажмите для изменения отрезка времени")
@@ -267,16 +306,18 @@ class DownloadItemWidget(QWidget):
         url_row.addWidget(self.badge_timerange)
         url_row.addStretch()
 
-        self.progress_bar = ProgressBar()
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setObjectName('ItemProgressBar')
+        self.progress_bar.setTextVisible(False)
         self.progress_bar.setFixedHeight(6)
         self.progress_bar.setValue(0)
 
         status_layout = QHBoxLayout()
 
-        self.status_label = BodyLabel()
+        self.status_label = QLabel()
         self.status_label.setObjectName('StatusLabelItem')
 
-        self.size_label = StrongBodyLabel()
+        self.size_label = QLabel()
         self.size_label.setObjectName('SizeLabelItem')
         self.size_label.setAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -298,48 +339,37 @@ class DownloadItemWidget(QWidget):
         buttons_layout.setContentsMargins(0, 0, 0, 0)
         buttons_layout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
-        self.play_button = TransparentToolButton(FluentIcon.PLAY)
-        self.play_button.setFixedSize(34, 34)
-        self.play_button.setToolTip(self.translator.translate('play_video', 'Смотреть видео'))
+        std_icon = QSize(16, 16)
+        self.play_button = _make_btn('play', 34, 34, std_icon, self.translator.translate('play_video', 'Смотреть видео'))
         self.play_button.clicked.connect(self.open_file_requested.emit)
 
-        self.download_button = TransparentToolButton(FluentIcon.DOWNLOAD)
-        self.download_button.setFixedSize(34, 34)
-        self.download_button.setToolTip("Скачать файл / Возобновить")
+        self.download_button = _make_btn('download', 34, 34, std_icon, "Скачать файл / Возобновить")
         self.download_button.clicked.connect(self.on_start_clicked)
 
-        self.sniff_browser_button = TransparentToolButton(FluentIcon.GLOBE)
-        self.sniff_browser_button.setFixedSize(34, 34)
-        self.sniff_browser_button.setToolTip(
+        self.sniff_browser_button = _make_btn(
+            'globe', 34, 34, std_icon,
             self.translator.translate('interactive_sniff_tooltip', 'Открыть страницу в браузере и перехватить поток вручную')
         )
         self.sniff_browser_button.clicked.connect(self.interactive_sniff_requested.emit)
         self.sniff_browser_button.hide()
 
-        self.timerange_button = TransparentToolButton(FluentIcon.HISTORY)
-        self.timerange_button.setFixedSize(34, 34)
-        self.timerange_button.setToolTip(self.translator.translate('time_range', 'Скачать отрезок / таймкоды'))
+        self.timerange_button = _make_btn(
+            'history', 34, 34, std_icon,
+            self.translator.translate('time_range', 'Скачать отрезок / таймкоды')
+        )
         self.timerange_button.clicked.connect(self.open_time_range_dialog)
         self.timerange_button.hide()
 
-        self.stop_button = TransparentToolButton(FluentIcon.PAUSE)
-        self.stop_button.setFixedSize(34, 34)
-        self.stop_button.setToolTip("Завершить стрим и СОБРАТЬ видео")
+        self.stop_button = _make_btn('pause', 34, 34, std_icon, "Завершить стрим и СОБРАТЬ видео")
         self.stop_button.clicked.connect(self.task.request_stop)
 
-        self.folder_button = TransparentToolButton(FluentIcon.FOLDER)
-        self.folder_button.setFixedSize(34, 34)
-        self.folder_button.setToolTip(self.translator.translate('show_in_folder', 'Показать в папке'))
+        self.folder_button = _make_btn('folder', 34, 34, std_icon, self.translator.translate('show_in_folder', 'Показать в папке'))
         self.folder_button.clicked.connect(self.open_folder_requested.emit)
 
-        self.more_button = TransparentToolButton(FluentIcon.MORE)
-        self.more_button.setFixedSize(34, 34)
-        self.more_button.setToolTip(self.translator.translate('more_actions', 'Другие действия'))
+        self.more_button = _make_btn('more', 34, 34, std_icon, self.translator.translate('more_actions', 'Другие действия'))
         self.more_button.clicked.connect(self.show_more_menu)
 
-        self.remove_button = TransparentToolButton(FluentIcon.DELETE)
-        self.remove_button.setFixedSize(34, 34)
-        self.remove_button.setToolTip(self.translator.translate('remove_from_list', 'Убрать из списка'))
+        self.remove_button = _make_btn('delete', 34, 34, std_icon, self.translator.translate('remove_from_list', 'Убрать из списка'))
         self.remove_button.clicked.connect(self.remove_requested.emit)
 
         buttons_layout.addWidget(self.play_button)
@@ -355,16 +385,10 @@ class DownloadItemWidget(QWidget):
         order_layout.setContentsMargins(2, 0, 0, 0)
         order_layout.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
-        self.move_up_button = TransparentToolButton(FluentIcon.UP)
-        self.move_up_button.setFixedSize(24, 18)
-        self.move_up_button.setIconSize(QSize(10, 10))
-        self.move_up_button.setToolTip(self.translator.translate('move_up_queue', 'Поднять выше в очереди'))
+        self.move_up_button = _make_btn('up', 24, 18, QSize(10, 10), self.translator.translate('move_up_queue', 'Поднять выше в очереди'))
         self.move_up_button.clicked.connect(self.move_up_requested.emit)
 
-        self.move_down_button = TransparentToolButton(FluentIcon.DOWN)
-        self.move_down_button.setFixedSize(24, 18)
-        self.move_down_button.setIconSize(QSize(10, 10))
-        self.move_down_button.setToolTip(self.translator.translate('move_down_queue', 'Опустить ниже в очереди'))
+        self.move_down_button = _make_btn('down', 24, 18, QSize(10, 10), self.translator.translate('move_down_queue', 'Опустить ниже в очереди'))
         self.move_down_button.clicked.connect(self.move_down_requested.emit)
 
         order_layout.addWidget(self.move_up_button)
@@ -375,6 +399,23 @@ class DownloadItemWidget(QWidget):
 
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.customContextMenuRequested.connect(self.show_context_menu)
+
+    def update_theme_icons(self, is_dark: bool):
+        if self._is_dark == is_dark:
+            return
+        self._is_dark = is_dark
+        icons = _get_dl_icons(is_dark)
+        self.btn_copy_url.setIcon(icons['copy'])
+        self.play_button.setIcon(icons['play'])
+        self.download_button.setIcon(icons['download'])
+        self.sniff_browser_button.setIcon(icons['globe'])
+        self.timerange_button.setIcon(icons['history'])
+        self.stop_button.setIcon(icons['pause'])
+        self.folder_button.setIcon(icons['folder'])
+        self.more_button.setIcon(icons['more'])
+        self.remove_button.setIcon(icons['delete'])
+        self.move_up_button.setIcon(icons['up'])
+        self.move_down_button.setIcon(icons['down'])
 
     def is_stream_active(self):
         is_stream = getattr(self.task, 'is_stream_mode', False)
@@ -527,8 +568,8 @@ class DownloadItemWidget(QWidget):
         else:
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(percent)
-        clean_text = re.sub(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)', '', text or '')
-        clean_text = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', clean_text).strip()
+        clean_text = _ANSI_RE1.sub('', text or '')
+        clean_text = _ANSI_RE2.sub('', clean_text).strip()
         self.status_label.setText(clean_text)
 
     def set_thumbnail(self, pixmap):
@@ -582,31 +623,44 @@ class DownloadItemWidget(QWidget):
         self.badge_quality.setEnabled(not is_incomplete and not is_active)
 
         raw_err = self.task.error_message or ""
-        clean_err = re.sub(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)', '', raw_err)
-        clean_err = re.sub(r'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', clean_err)
-        clean_err = re.sub(r'^(?:Ошибка загрузчика:\s*)+(?:ERROR:\s*)+', '', clean_err, flags=re.IGNORECASE).strip()
+        if raw_err:
+            clean_err = _ANSI_RE1.sub('', raw_err)
+            clean_err = _ANSI_RE2.sub('', clean_err)
+            clean_err = _ERR_PREFIX_RE.sub('', clean_err).strip()
+        else:
+            clean_err = ""
 
         err_prefix = self.translator.translate('status_error', 'Ошибка')
         err_display = clean_err if clean_err.lower().startswith(err_prefix.lower()) else f"{err_prefix}: {clean_err}"
 
-        status_text_map = {
-            DownloadTask.Status.PENDING: self.translator.translate('status_pending', 'Ожидание...'),
-            DownloadTask.Status.FETCHING_INFO: self.translator.translate('status_fetching_info', 'Получение данных...'),
-            DownloadTask.Status.DOWNLOADING: self.translator.translate('status_downloading', 'Скачивание...'),
-            DownloadTask.Status.PROCESSING: self.translator.translate('status_processing', 'Обработка...'),
-            DownloadTask.Status.COMPLETED: self.translator.translate('status_completed', 'Скачано'),
-            DownloadTask.Status.ERROR: err_display,
-            DownloadTask.Status.STOPPED: self.translator.translate('status_stopped', 'Стрим завершен и сохранен'),
-        }
-
-        base_text = status_text_map.get(status, "")
-
         if self.is_stream_active():
             base_text = self.translator.translate('status_recording', 'Идет запись потока...')
+        elif status == DownloadTask.Status.ERROR:
+            base_text = err_display
+        elif status == DownloadTask.Status.PENDING:
+            base_text = self.translator.translate('status_pending', 'Ожидание...')
+        elif status == DownloadTask.Status.FETCHING_INFO:
+            base_text = self.translator.translate('status_fetching_info', 'Получение данных...')
+        elif status == DownloadTask.Status.DOWNLOADING:
+            base_text = self.translator.translate('status_downloading', 'Скачивание...')
+        elif status == DownloadTask.Status.PROCESSING:
+            base_text = self.translator.translate('status_processing', 'Обработка...')
+        elif status == DownloadTask.Status.COMPLETED:
+            base_text = self.translator.translate('status_completed', 'Скачано')
+        elif status == DownloadTask.Status.STOPPED:
+            base_text = self.translator.translate('status_stopped', 'Стрим завершен и сохранен')
+        else:
+            base_text = ""
 
         self.status_label.setText(base_text)
-        self.setProperty('status', status.value)
-        self.style().polish(self)
+        status_val = status.value
+        if self._last_status_prop != status_val:
+            self._last_status_prop = status_val
+            self.setProperty('status', status_val)
+            st = self.style()
+            if st is not None:
+                st.unpolish(self)
+                st.polish(self)
         if hasattr(self.task, 'list_item') and self.task.list_item:
             self.task.list_item.setSizeHint(self.sizeHint())
 

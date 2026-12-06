@@ -99,19 +99,8 @@ if hasattr(sys.stderr, 'reconfigure'):
     except Exception:
         pass
 
-# Подавляем внутренний шум Qt Multimedia и FFmpeg в консоли (Could not update timestamps for skipped samples)
+# Подавляем внутренний шум Qt Multimedia и FFmpeg в консоли
 os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg.warning=false;qt.multimedia.*=false")
-try:
-    import ctypes
-    from PyQt6.QtCore import QLibraryInfo
-    qt_bin = QLibraryInfo.path(QLibraryInfo.LibraryPath.BinariesPath)
-    for dll in ('avutil-59.dll', 'avutil-58.dll'):
-        dll_path = os.path.join(qt_bin, dll)
-        if os.path.exists(dll_path):
-            ctypes.CDLL(dll_path).av_log_set_level(16)  # AV_LOG_ERROR
-            break
-except Exception:
-    pass
 
 
 
@@ -120,22 +109,26 @@ def setup_logging():
     os.makedirs(log_dir, exist_ok=True)
     log_file = os.path.join(log_dir, 'app.log')
 
+    is_debug = ('--debug' in sys.argv or '--console' in sys.argv)
+    log_level = logging.DEBUG if is_debug else logging.INFO
+
     root_logger = logging.getLogger()
-    root_logger.setLevel(logging.DEBUG)
+    root_logger.setLevel(log_level)
 
     if not root_logger.handlers:
-        # Файловый логгер с ротацией (полный DEBUG)
+        # Файловый логгер с ротацией (INFO по умолчанию, DEBUG с флагом --debug / --console)
         file_handler = RotatingFileHandler(log_file, maxBytes=5 * 1024 * 1024, backupCount=3, encoding='utf-8')
         file_formatter = logging.Formatter('%(asctime)s - %(levelname)s - %(name)s - %(message)s')
         file_handler.setFormatter(file_formatter)
+        file_handler.setLevel(log_level)
         root_logger.addHandler(file_handler)
 
-        # Консольный логгер в реальном времени (INFO+)
+        # Консольный логгер в реальном времени
         if sys.stdout:
             console_handler = logging.StreamHandler(sys.stdout)
             console_formatter = logging.Formatter('%(asctime)s [%(levelname)s] %(message)s', datefmt='%H:%M:%S')
             console_handler.setFormatter(console_formatter)
-            console_handler.setLevel(logging.INFO)
+            console_handler.setLevel(log_level)
             root_logger.addHandler(console_handler)
 
     # Приглушаем излишне шумные сторонние библиотеки в консоли
@@ -164,7 +157,8 @@ def get_app_settings():
         try:
             os.makedirs(data_dir, exist_ok=True)
             s = QSettings(ini_path, QSettings.Format.IniFormat)
-            s.setValue('portable_mode', True)
+            if not s.value('portable_mode', False, type=bool):
+                s.setValue('portable_mode', True)
             return s
         except Exception:
             pass
@@ -198,8 +192,9 @@ def main():
         else:
             logger.warning(f'Иконка не найдена по пути: {icon_path}')
 
+        ThemeManager.ensure_base_theme(settings)
         from app.main_window import MainWindow
-        window = MainWindow(translator, settings)
+        window = MainWindow(translator, settings, apply_icons=False)
 
         theme_manager = ThemeManager(window.settings, window)
         theme_manager.apply_theme()

@@ -4,6 +4,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+_WRITABLE_DIR_CACHE: dict[tuple[str, str], str] = {}
+_ARIA2C_PATH_CACHE: str | None = None
+
 
 def get_base_dir() -> str:
     """Возвращает базовую директорию приложения (папку исполняемого файла или корня проекта)."""
@@ -44,8 +47,14 @@ def get_writable_dir(subfolder: str = "") -> str:
        автоматически перенаправляет в %LOCALAPPDATA%\\Universal Media Downloader\\subfolder.
     """
     base_dir = get_base_dir()
+    cache_key = (base_dir, subfolder)
+    cached = _WRITABLE_DIR_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     target_dir = os.path.join(base_dir, subfolder) if subfolder else base_dir
     if is_dir_writable(target_dir):
+        _WRITABLE_DIR_CACHE[cache_key] = target_dir
         return target_dir
 
     local_app_data = os.environ.get('LOCALAPPDATA') or os.path.expanduser('~')
@@ -55,6 +64,7 @@ def get_writable_dir(subfolder: str = "") -> str:
         os.makedirs(fallback_dir, exist_ok=True)
     except Exception:
         pass
+    _WRITABLE_DIR_CACHE[cache_key] = fallback_dir
     return fallback_dir
 
 

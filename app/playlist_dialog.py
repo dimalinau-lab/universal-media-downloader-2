@@ -2,7 +2,7 @@ from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
                              QListWidget, QListWidgetItem, QMessageBox)
 from PyQt6.QtCore import Qt
 from qfluentwidgets import (SearchLineEdit, PushButton, PrimaryPushButton,
-                            SubtitleLabel, BodyLabel, CaptionLabel, LineEdit, isDarkTheme)
+                            SubtitleLabel, CaptionLabel, LineEdit, isDarkTheme)
 
 
 def parse_range_spec(raw: str) -> set[int]:

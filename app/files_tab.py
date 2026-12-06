@@ -5,17 +5,62 @@ import subprocess
 import hashlib
 from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QListWidget, QListWidgetItem, QPushButton, QLabel, QMessageBox,
-                             QDialog, QMenu, QFrame, QInputDialog)
-from PyQt6.QtCore import Qt, QUrl, QRunnable, pyqtSignal, QObject, QThreadPool, QTimer
+                             QDialog, QMenu, QFrame, QInputDialog, QToolButton)
+from PyQt6.QtCore import Qt, QUrl, QRunnable, pyqtSignal, QObject, QThreadPool, QTimer, QSize
 from PyQt6.QtGui import QDesktopServices, QPixmap, QImage, QAction
 from qfluentwidgets import (TransparentToolButton, FluentIcon, Slider,
                             PushButton, PrimaryPushButton, LineEdit, BodyLabel,
-                            ComboBox, StrongBodyLabel, CaptionLabel, SwitchButton, SearchLineEdit)
-from PyQt6.QtMultimedia import QMediaPlayer, QAudioOutput
-from PyQt6.QtMultimediaWidgets import QVideoWidget
-from .audio_convert_dialog import AudioConvertDialog
-from .media_info_dialog import MediaInfoDialog
+                            ComboBox, StrongBodyLabel, CaptionLabel, SwitchButton, SearchLineEdit,
+                            Theme, isDarkTheme)
 from .path_manager import get_data_dir, get_downloads_dir
+
+QMediaPlayer = None
+QAudioOutput = None
+QVideoWidget = None
+_FILES_ICON_CACHE: dict[bool, dict[str, object]] = {}
+
+
+def _suppress_ffmpeg_log_noise():
+    try:
+        import ctypes
+        from PyQt6.QtCore import QLibraryInfo
+        qt_bin = QLibraryInfo.path(QLibraryInfo.LibraryPath.BinariesPath)
+        for dll in ('avutil-59.dll', 'avutil-58.dll'):
+            dll_path = os.path.join(qt_bin, dll)
+            if os.path.exists(dll_path):
+                ctypes.CDLL(dll_path).av_log_set_level(16)
+                break
+    except Exception:
+        pass
+
+
+def _ensure_multimedia():
+    global QMediaPlayer, QAudioOutput, QVideoWidget
+    if QMediaPlayer is None:
+        _suppress_ffmpeg_log_noise()
+        from PyQt6.QtMultimedia import QMediaPlayer as _MP, QAudioOutput as _AO
+        from PyQt6.QtMultimediaWidgets import QVideoWidget as _VW
+        QMediaPlayer = _MP
+        QAudioOutput = _AO
+        QVideoWidget = _VW
+
+
+def _get_files_icons(is_dark: bool) -> dict[str, object]:
+    cached = _FILES_ICON_CACHE.get(is_dark)
+    if cached is not None:
+        return cached
+    theme = Theme.DARK if is_dark else Theme.LIGHT
+    icons = {
+        'play': FluentIcon.PLAY.icon(theme),
+        'cut': FluentIcon.CUT.icon(theme),
+        'save': FluentIcon.SAVE.icon(theme),
+        'music': FluentIcon.MUSIC.icon(theme),
+        'info': FluentIcon.INFO.icon(theme),
+        'folder': FluentIcon.FOLDER.icon(theme),
+        'delete': FluentIcon.DELETE.icon(theme),
+    }
+    _FILES_ICON_CACHE[is_dark] = icons
+    return icons
 
 AUDIO_EXTENSIONS = ('.mp3', '.m4a', '.wav', '.flac', '.aac', '.opus', '.ogg')
 VIDEO_EXTENSIONS = ('.mp4', '.mkv', '.avi', '.webm', '.mov')
@@ -133,6 +178,7 @@ class LocalFileItemWidget(QWidget):
         self._initial_size_bytes = size_bytes
         self.parent_tab = parent_tab
         self.translator = parent_tab.translator
+        self._is_dark = isDarkTheme()
         self.setObjectName('DownloadItem')
         self.initUI()
         self.load_thumbnail()
@@ -219,32 +265,38 @@ class LocalFileItemWidget(QWidget):
         btn_grid.setSpacing(4)
         btn_grid.setContentsMargins(0, 0, 0, 0)
 
-        self.btn_open = TransparentToolButton(FluentIcon.PLAY)
-        self.btn_open.setFixedSize(32, 32)
+        icons = _get_files_icons(self._is_dark)
+        icon_sz = QSize(16, 16)
+
+        def _make_btn(icon_key: str):
+            btn = QToolButton(self)
+            btn.setObjectName('CardActionBtn')
+            btn.setAutoRaise(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedSize(32, 32)
+            btn.setIconSize(icon_sz)
+            btn.setIcon(icons[icon_key])
+            return btn
+
+        self.btn_open = _make_btn('play')
         self.btn_open.clicked.connect(self.open_file)
 
-        self.btn_cut = TransparentToolButton(FluentIcon.CUT)
-        self.btn_cut.setFixedSize(32, 32)
+        self.btn_cut = _make_btn('cut')
         self.btn_cut.clicked.connect(self.cut_file)
 
-        self.btn_compress = TransparentToolButton(FluentIcon.SAVE)
-        self.btn_compress.setFixedSize(32, 32)
+        self.btn_compress = _make_btn('save')
         self.btn_compress.clicked.connect(self.compress_file)
 
-        self.btn_audio = TransparentToolButton(FluentIcon.MUSIC)
-        self.btn_audio.setFixedSize(32, 32)
+        self.btn_audio = _make_btn('music')
         self.btn_audio.clicked.connect(self.extract_audio)
 
-        self.btn_info = TransparentToolButton(FluentIcon.INFO)
-        self.btn_info.setFixedSize(32, 32)
+        self.btn_info = _make_btn('info')
         self.btn_info.clicked.connect(self.show_media_info)
 
-        self.btn_folder = TransparentToolButton(FluentIcon.FOLDER)
-        self.btn_folder.setFixedSize(32, 32)
+        self.btn_folder = _make_btn('folder')
         self.btn_folder.clicked.connect(self.open_folder)
 
-        self.btn_delete = TransparentToolButton(FluentIcon.DELETE)
-        self.btn_delete.setFixedSize(32, 32)
+        self.btn_delete = _make_btn('delete')
         self.btn_delete.clicked.connect(self.delete_file)
 
         btn_grid.addWidget(self.btn_open, 0, 0)
@@ -261,6 +313,19 @@ class LocalFileItemWidget(QWidget):
         self.customContextMenuRequested.connect(self.show_context_menu)
 
         self.update_translations()
+
+    def update_theme_icons(self, is_dark: bool):
+        if self._is_dark == is_dark:
+            return
+        self._is_dark = is_dark
+        icons = _get_files_icons(is_dark)
+        self.btn_open.setIcon(icons['play'])
+        self.btn_cut.setIcon(icons['cut'])
+        self.btn_compress.setIcon(icons['save'])
+        self.btn_audio.setIcon(icons['music'])
+        self.btn_info.setIcon(icons['info'])
+        self.btn_folder.setIcon(icons['folder'])
+        self.btn_delete.setIcon(icons['delete'])
 
     def show_context_menu(self, pos):
         menu = QMenu(self)
@@ -321,6 +386,7 @@ class LocalFileItemWidget(QWidget):
         ffmpeg_path = getattr(self.parent_tab.parent_window, 'ffmpeg_path', None)
         if not ffmpeg_path:
             return
+        from .audio_convert_dialog import AudioConvertDialog
         dialog = AudioConvertDialog(self.filepath, ffmpeg_path, self.translator, self)
         if dialog.exec():
             self.parent_tab.load_files(force=True)
@@ -335,6 +401,7 @@ class LocalFileItemWidget(QWidget):
         if not ffprobe_path or not os.path.exists(ffprobe_path):
             QMessageBox.warning(self, "Ошибка", "FFprobe не найден в системе.")
             return
+        from .media_info_dialog import MediaInfoDialog
         dialog = MediaInfoDialog(self.filepath, ffprobe_path, self.translator, self)
         dialog.exec()
 
@@ -537,6 +604,7 @@ class VideoPreviewDialog(QDialog):
     """
     def __init__(self, filepath, ffmpeg_path=None, translator=None, parent=None):
         super().__init__(parent)
+        _ensure_multimedia()
         self.filepath = filepath
         self.ffmpeg_path = ffmpeg_path
         self.translator = translator
@@ -907,6 +975,7 @@ class VideoCompressDialog(QDialog):
 class VideoCutterDialog(QDialog):
     def __init__(self, filepath, ffmpeg_path, parent=None):
         super().__init__(parent)
+        _ensure_multimedia()
         self.filepath = filepath
         self.ffmpeg_path = ffmpeg_path
         self.initUI()
@@ -1273,7 +1342,7 @@ class FilesTab(QWidget):
         self._all_files = []
         self._pending_files = []
         self._batch_timer = QTimer(self)
-        self._batch_timer.setInterval(10)
+        self._batch_timer.setInterval(1)
         self._batch_timer.timeout.connect(self._append_next_batch)
         self.initUI()
 
@@ -1390,8 +1459,8 @@ class FilesTab(QWidget):
         if not self._pending_files:
             self._batch_timer.stop()
             return
-        batch = self._pending_files[:12]
-        self._pending_files = self._pending_files[12:]
+        batch = self._pending_files[:40]
+        self._pending_files = self._pending_files[40:]
         self.files_list.setUpdatesEnabled(False)
         try:
             for item_data in batch:
@@ -1408,6 +1477,13 @@ class FilesTab(QWidget):
             self.files_list.setUpdatesEnabled(True)
         if not self._pending_files:
             self._batch_timer.stop()
+
+    def update_theme_icons(self, is_dark: bool):
+        for i in range(self.files_list.count()):
+            item = self.files_list.item(i)
+            widget = self.files_list.itemWidget(item)
+            if hasattr(widget, 'update_theme_icons'):
+                widget.update_theme_icons(is_dark)
 
     def open_folder(self):
         self.parent_window.open_save_folder()

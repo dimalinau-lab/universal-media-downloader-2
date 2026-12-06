@@ -1,9 +1,17 @@
+import atexit
 import json
 import logging
 import os
+import threading
+import weakref
 from datetime import datetime
 
-from PyQt6.QtCore import QRectF, QSize, Qt, QUrl, pyqtSignal
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
+from PyQt6.QtCore import QPoint, QRectF, QSize, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QDesktopServices, QPainter
 from PyQt6.QtWidgets import (
     QApplication,
@@ -17,19 +25,17 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QSizePolicy,
     QStackedWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 from qfluentwidgets import (
-    BodyLabel,
-    CaptionLabel,
     ComboBox,
     FluentIcon,
     PushButton,
     SearchLineEdit,
-    StrongBodyLabel,
     SubtitleLabel,
-    TransparentToolButton,
+    Theme,
     isDarkTheme,
 )
 
@@ -37,68 +43,144 @@ from .ui_components import EmptyStateCard
 
 logger = logging.getLogger(__name__)
 
+_HISTORY_CARD_SIZE = QSize(560, 82)
+_INITIAL_MATERIALIZE = 24
+_HISTORY_ICON_CACHE: dict[bool, dict[str, object]] = {}
+
+
+def _get_history_icons(is_dark: bool) -> dict[str, object]:
+    cached = _HISTORY_ICON_CACHE.get(is_dark)
+    if cached is not None:
+        return cached
+    theme = Theme.DARK if is_dark else Theme.LIGHT
+    icons = {
+        'sync': FluentIcon.SYNC.icon(theme),
+        'folder': FluentIcon.FOLDER.icon(theme),
+        'link': FluentIcon.LINK.icon(theme),
+        'delete': FluentIcon.DELETE.icon(theme),
+    }
+    _HISTORY_ICON_CACHE[is_dark] = icons
+    return icons
+
 
 class HistoryManager:
-    """JSON-backed download history storage (max 500 entries)."""
+    """JSON-backed download history storage (max 500 entries) with debounced async disk writes."""
+
+    SAVE_DEBOUNCE_SEC = 0.5
 
     def __init__(self, data_dir):
         self.data_dir = data_dir
         os.makedirs(data_dir, exist_ok=True)
         self.history_file = os.path.join(data_dir, 'history.json')
         self._history = []
+        self._save_lock = threading.Lock()
+        self._save_timer: threading.Timer | None = None
+        self._dirty = False
         self._load()
+
+        self_ref = weakref.ref(self)
+
+        def _flush_on_exit():
+            inst = self_ref()
+            if inst is not None:
+                inst.flush()
+
+        atexit.register(_flush_on_exit)
 
     def _load(self):
         try:
             if os.path.exists(self.history_file):
-                with open(self.history_file, 'r', encoding='utf-8') as f:
-                    self._history = json.load(f)
+                if _orjson is not None:
+                    with open(self.history_file, 'rb') as f:
+                        self._history = _orjson.loads(f.read())
+                else:
+                    with open(self.history_file, 'r', encoding='utf-8') as f:
+                        self._history = json.load(f)
         except Exception as e:
             logger.error(f"Failed to load history: {e}")
             self._history = []
 
-    def _save(self):
+    def _write_snapshot(self, snapshot: list):
+        if not os.path.isdir(self.data_dir):
+            return
         try:
-            tmp_file = f"{self.history_file}.tmp.{os.getpid()}"
-            with open(tmp_file, 'w', encoding='utf-8') as f:
-                json.dump(self._history, f, ensure_ascii=False, indent=2)
+            tmp_file = f"{self.history_file}.tmp.{os.getpid()}.{threading.get_ident()}"
+            if _orjson is not None:
+                with open(tmp_file, 'wb') as f:
+                    f.write(_orjson.dumps(snapshot, option=_orjson.OPT_INDENT_2))
+            else:
+                with open(tmp_file, 'w', encoding='utf-8') as f:
+                    json.dump(snapshot, f, ensure_ascii=False, indent=2)
             os.replace(tmp_file, self.history_file)
         except Exception as e:
             logger.error(f"Failed to save history: {e}")
 
+    def _schedule_save(self):
+        with self._save_lock:
+            self._dirty = True
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+            timer = threading.Timer(self.SAVE_DEBOUNCE_SEC, self.flush)
+            timer.daemon = True
+            self._save_timer = timer
+            timer.start()
+
+    def flush(self):
+        """Immediately writes pending history changes to disk if dirty."""
+        snapshot = None
+        with self._save_lock:
+            if self._save_timer is not None:
+                self._save_timer.cancel()
+                self._save_timer = None
+            if not self._dirty:
+                return
+            snapshot = [dict(e) for e in self._history]
+            self._dirty = False
+        if snapshot is not None:
+            self._write_snapshot(snapshot)
+
+    def _save(self):
+        self._schedule_save()
+
     def add_entry(self, url, title, platform, status, file_path=None):
-        # Update a recent matching entry instead of duplicating it.
-        for existing in self._history[:30]:
-            if existing.get('url') == url:
-                existing['title'] = title or existing.get('title')
-                existing['platform'] = platform or existing.get('platform')
-                existing['status'] = status
-                if file_path:
-                    existing['file_path'] = file_path
-                existing['date'] = datetime.now().isoformat()
-                self._save()
-                return existing
+        with self._save_lock:
+            # Update a recent matching entry instead of duplicating it.
+            for existing in self._history[:30]:
+                if existing.get('url') == url:
+                    existing['title'] = title or existing.get('title')
+                    existing['platform'] = platform or existing.get('platform')
+                    existing['status'] = status
+                    if file_path:
+                        existing['file_path'] = file_path
+                    existing['date'] = datetime.now().isoformat()
+                    self._dirty = True
+                    res = existing
+                    break
+            else:
+                max_id = max((e.get('id', 0) for e in self._history if isinstance(e.get('id'), int)), default=0)
+                entry = {
+                    'id': max_id + 1,
+                    'url': url,
+                    'title': title,
+                    'platform': platform,
+                    'status': status,
+                    'file_path': file_path,
+                    'date': datetime.now().isoformat(),
+                }
+                self._history.insert(0, entry)
 
-        max_id = max((e.get('id', 0) for e in self._history if isinstance(e.get('id'), int)), default=0)
-        entry = {
-            'id': max_id + 1,
-            'url': url,
-            'title': title,
-            'platform': platform,
-            'status': status,
-            'file_path': file_path,
-            'date': datetime.now().isoformat(),
-        }
-        self._history.insert(0, entry)
-
-        if len(self._history) > 500:
-            self._history = self._history[:500]
-
-        self._save()
-        return entry
+                if len(self._history) > 500:
+                    self._history = self._history[:500]
+                self._dirty = True
+                res = entry
+        self._schedule_save()
+        return res
 
     def get_all(self):
         return self._history.copy()
+
+    def get_all_ref(self):
+        return self._history
 
     def search(self, query):
         query = query.lower()
@@ -109,17 +191,22 @@ class HistoryManager:
         ]
 
     def clear(self):
-        self._history = []
-        self._save()
+        with self._save_lock:
+            self._history = []
+        self._schedule_save()
 
     def remove_entry(self, entry_id):
-        self._history = [e for e in self._history if e.get('id') != entry_id]
-        self._save()
+        with self._save_lock:
+            self._history = [e for e in self._history if e.get('id') != entry_id]
+        self._schedule_save()
 
 
 def _format_entry_date(date_str: str) -> str:
     if not date_str:
         return ''
+    # Fast path for standard ISO-8601 'YYYY-MM-DDTHH:MM...'
+    if len(date_str) >= 16 and date_str[10] in ('T', ' '):
+        return f"{date_str[:10]} {date_str[11:16]}"
     try:
         return datetime.fromisoformat(date_str).strftime('%Y-%m-%d %H:%M')
     except Exception:
@@ -144,11 +231,12 @@ class HistoryItemWidget(QFrame):
     copy_link_requested = pyqtSignal(dict)
     remove_requested = pyqtSignal(dict)
 
-    def __init__(self, entry: dict, translator, parent=None):
+    def __init__(self, entry: dict, translator, parent=None, exists_cache: dict | None = None):
         super().__init__(parent)
         self.entry = entry
         self.translator = translator
         self._is_selected = False
+        self._is_dark = isDarkTheme()
         self.setObjectName('HistoryItem')
 
         layout = QHBoxLayout(self)
@@ -158,38 +246,27 @@ class HistoryItemWidget(QFrame):
         info_layout = QVBoxLayout()
         info_layout.setSpacing(4)
 
-        full_title = entry.get('title') or 'Unknown'
-        display_title = full_title if len(full_title) <= 90 else f"{full_title[:87]}..."
-        self.title_label = StrongBodyLabel(display_title, self)
+        self.title_label = QLabel(self)
         self.title_label.setObjectName('TitleLabel')
-        self.title_label.setToolTip(full_title)
         self.title_label.setWordWrap(False)
         info_layout.addWidget(self.title_label)
 
-        url = entry.get('url', '') or ''
-        display_url = url if len(url) <= 80 else f"{url[:77]}..."
-        self.url_label = CaptionLabel(display_url, self)
+        self.url_label = QLabel(self)
         self.url_label.setObjectName('UrlLabel')
-        self.url_label.setToolTip(url)
         info_layout.addWidget(self.url_label)
 
         meta_layout = QHBoxLayout()
         meta_layout.setSpacing(6)
         meta_layout.setContentsMargins(0, 2, 0, 0)
 
-        platform_name = entry.get('platform') or 'Unknown'
-        self.platform_badge = QLabel(platform_name, self)
+        self.platform_badge = QLabel(self)
         self.platform_badge.setObjectName('StatsPill')
         meta_layout.addWidget(self.platform_badge)
 
-        status = entry.get('status', 'unknown') or 'unknown'
-        status_text = self.translator.translate(f'status_{status}', status.capitalize())
-        self.status_badge = QLabel(status_text, self)
-        self.status_badge.setObjectName(_status_badge_object_name(status))
+        self.status_badge = QLabel(self)
         meta_layout.addWidget(self.status_badge)
 
-        date_text = _format_entry_date(entry.get('date', ''))
-        self.date_label = BodyLabel(date_text, self)
+        self.date_label = QLabel(self)
         self.date_label.setObjectName('HintLabel')
         meta_layout.addWidget(self.date_label)
         meta_layout.addStretch(1)
@@ -200,41 +277,96 @@ class HistoryItemWidget(QFrame):
         actions_layout = QHBoxLayout()
         actions_layout.setSpacing(4)
 
-        self.btn_redownload = TransparentToolButton(FluentIcon.SYNC, self)
-        self.btn_redownload.setFixedSize(32, 32)
-        self.btn_redownload.setToolTip(
-            self.translator.translate('history_redownload_tooltip', 'Скачать повторно')
-        )
+        icons = _get_history_icons(self._is_dark)
+        icon_sz = QSize(16, 16)
+
+        def _make_btn(icon_key: str, tip_key: str, tip_default: str):
+            btn = QToolButton(self)
+            btn.setObjectName('CardActionBtn')
+            btn.setAutoRaise(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedSize(32, 32)
+            btn.setIconSize(icon_sz)
+            btn.setIcon(icons[icon_key])
+            btn.setToolTip(self.translator.translate(tip_key, tip_default))
+            return btn
+
+        self.btn_redownload = _make_btn('sync', 'history_redownload_tooltip', 'Скачать повторно')
         self.btn_redownload.clicked.connect(lambda: self.redownload_requested.emit(self.entry))
         actions_layout.addWidget(self.btn_redownload)
 
-        file_path = entry.get('file_path') or ''
-        self.btn_open_file = TransparentToolButton(FluentIcon.FOLDER, self)
-        self.btn_open_file.setFixedSize(32, 32)
-        self.btn_open_file.setToolTip(
-            self.translator.translate('history_open_file_tooltip', 'Открыть файл')
-        )
-        self.btn_open_file.setVisible(bool(file_path and os.path.exists(file_path)))
+        self.btn_open_file = _make_btn('folder', 'history_open_file_tooltip', 'Открыть файл')
         self.btn_open_file.clicked.connect(lambda: self.open_file_requested.emit(self.entry))
         actions_layout.addWidget(self.btn_open_file)
 
-        self.btn_copy = TransparentToolButton(FluentIcon.LINK, self)
-        self.btn_copy.setFixedSize(32, 32)
-        self.btn_copy.setToolTip(
-            self.translator.translate('history_copy_link_tooltip', 'Копировать ссылку')
-        )
+        self.btn_copy = _make_btn('link', 'history_copy_link_tooltip', 'Копировать ссылку')
         self.btn_copy.clicked.connect(lambda: self.copy_link_requested.emit(self.entry))
         actions_layout.addWidget(self.btn_copy)
 
-        self.btn_remove = TransparentToolButton(FluentIcon.DELETE, self)
-        self.btn_remove.setFixedSize(32, 32)
-        self.btn_remove.setToolTip(
-            self.translator.translate('history_remove_tooltip', 'Удалить из истории')
-        )
+        self.btn_remove = _make_btn('delete', 'history_remove_tooltip', 'Удалить из истории')
         self.btn_remove.clicked.connect(lambda: self.remove_requested.emit(self.entry))
         actions_layout.addWidget(self.btn_remove)
 
         layout.addLayout(actions_layout)
+        self.set_entry(entry, exists_cache=exists_cache)
+
+    def set_entry(self, entry: dict, exists_cache: dict | None = None, refresh_tooltips: bool = False):
+        self.entry = entry
+        full_title = entry.get('title') or 'Unknown'
+        display_title = full_title if len(full_title) <= 90 else f"{full_title[:87]}..."
+        self.title_label.setText(display_title)
+        self.title_label.setToolTip(full_title)
+
+        url = entry.get('url', '') or ''
+        display_url = url if len(url) <= 80 else f"{url[:77]}..."
+        self.url_label.setText(display_url)
+        self.url_label.setToolTip(url)
+
+        self.platform_badge.setText(entry.get('platform') or 'Unknown')
+
+        status = entry.get('status', 'unknown') or 'unknown'
+        status_text = self.translator.translate(f'status_{status}', status.capitalize())
+        badge_obj = _status_badge_object_name(status)
+        if self.status_badge.objectName() != badge_obj:
+            self.status_badge.setObjectName(badge_obj)
+            st = self.status_badge.style()
+            if st is not None:
+                st.unpolish(self.status_badge)
+                st.polish(self.status_badge)
+        self.status_badge.setText(status_text)
+
+        self.date_label.setText(_format_entry_date(entry.get('date', '')))
+
+        file_path = entry.get('file_path') or ''
+        if file_path:
+            if exists_cache is not None:
+                has_file = exists_cache.get(file_path)
+                if has_file is None:
+                    has_file = os.path.exists(file_path)
+                    exists_cache[file_path] = has_file
+            else:
+                has_file = os.path.exists(file_path)
+        else:
+            has_file = False
+        self.btn_open_file.setVisible(has_file)
+
+        if refresh_tooltips:
+            self.btn_redownload.setToolTip(self.translator.translate('history_redownload_tooltip', 'Скачать повторно'))
+            self.btn_open_file.setToolTip(self.translator.translate('history_open_file_tooltip', 'Открыть файл'))
+            self.btn_copy.setToolTip(self.translator.translate('history_copy_link_tooltip', 'Копировать ссылку'))
+            self.btn_remove.setToolTip(self.translator.translate('history_remove_tooltip', 'Удалить из истории'))
+
+    def update_theme_icons(self, is_dark: bool):
+        if self._is_dark == is_dark:
+            return
+        self._is_dark = is_dark
+        icons = _get_history_icons(is_dark)
+        self.btn_redownload.setIcon(icons['sync'])
+        self.btn_open_file.setIcon(icons['folder'])
+        self.btn_copy.setIcon(icons['link'])
+        self.btn_remove.setIcon(icons['delete'])
+        if self._is_selected:
+            self.update()
 
     def set_selected(self, selected: bool):
         if self._is_selected != selected:
@@ -248,13 +380,13 @@ class HistoryItemWidget(QFrame):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor('#4cc2ff') if isDarkTheme() else QColor('#005fb8'))
+        painter.setBrush(QColor('#4cc2ff') if self._is_dark else QColor('#005fb8'))
         pill_h = min(42, max(20, self.height() - 36))
         pill_y = (self.height() - pill_h) / 2.0
         painter.drawRoundedRect(QRectF(4.0, pill_y, 3.0, float(pill_h)), 1.5, 1.5)
 
     def sizeHint(self):
-        return QSize(560, 82)
+        return _HISTORY_CARD_SIZE
 
 
 class HistoryTab(QWidget):
@@ -264,16 +396,21 @@ class HistoryTab(QWidget):
     redownload_timerange_requested = pyqtSignal(str)
     go_downloads_requested = pyqtSignal()
 
-    def __init__(self, translator, parent=None):
+    def __init__(self, translator, parent=None, history_manager=None):
         super().__init__(parent)
         self.translator = translator
         self.parent_window = parent
         self.current_status_filter = 'all'
+        self._selected_widgets: set[HistoryItemWidget] = set()
+        self._last_platforms_sig = None
 
-        from app.path_manager import get_data_dir
+        if history_manager is not None:
+            self.history_manager = history_manager
+        else:
+            from app.path_manager import get_data_dir
 
-        data_dir = get_data_dir()
-        self.history_manager = HistoryManager(data_dir)
+            data_dir = get_data_dir()
+            self.history_manager = HistoryManager(data_dir)
 
         self.initUI()
         self.load_history()
@@ -388,6 +525,7 @@ class HistoryTab(QWidget):
         self.history_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.history_list.customContextMenuRequested.connect(self.show_context_menu)
         self.history_list.itemSelectionChanged.connect(self._sync_selection_states)
+        self.history_list.verticalScrollBar().valueChanged.connect(self._on_history_scroll)
         self.content_stack.addWidget(self.history_list)
 
         self.empty_container = QWidget(self)
@@ -423,11 +561,18 @@ class HistoryTab(QWidget):
         if not current_platform:
             current_platform = 'all'
 
-        seen = []
+        seen_set = set()
         for entry in entries:
             p = (entry.get('platform') or '').strip()
-            if p and p not in seen:
-                seen.append(p)
+            if p:
+                seen_set.add(p)
+
+        sorted_plats = tuple(sorted(seen_set, key=str.lower))
+        lang = getattr(self.translator, 'current_language', 'ru')
+        sig = (lang, sorted_plats)
+        if sig == self._last_platforms_sig and self.platform_combo.count() > 0:
+            return
+        self._last_platforms_sig = sig
 
         self.platform_combo.blockSignals(True)
         self.platform_combo.clear()
@@ -437,7 +582,7 @@ class HistoryTab(QWidget):
             userData='all',
         )
         target_idx = 0
-        for idx, plat in enumerate(sorted(seen, key=str.lower), start=1):
+        for idx, plat in enumerate(sorted_plats, start=1):
             self.platform_combo.addItem(plat, userData=plat)
             if plat == current_platform:
                 target_idx = idx
@@ -446,10 +591,10 @@ class HistoryTab(QWidget):
 
     def load_history(self):
         """Load and display history."""
-        entries = self.history_manager.get_all()
+        entries = self.history_manager.get_all_ref()
         self._populate_platforms(entries)
         self._update_stats(entries)
-        self._apply_filters(entries)
+        self._apply_filters(entries, force_rebind=True)
 
     def _filter_entries(self, entries: list[dict]) -> list[dict]:
         query = self.search_input.text().strip().lower()
@@ -459,9 +604,13 @@ class HistoryTab(QWidget):
         if not selected_platform:
             selected_platform = 'all'
 
+        status_filter = self.current_status_filter
+        if status_filter == 'all' and selected_platform == 'all' and not query:
+            return entries
+
         filtered = []
         for entry in entries:
-            if self.current_status_filter != 'all' and entry.get('status') != self.current_status_filter:
+            if status_filter != 'all' and entry.get('status') != status_filter:
                 continue
             if selected_platform != 'all' and (entry.get('platform') or '').strip() != selected_platform:
                 continue
@@ -473,12 +622,12 @@ class HistoryTab(QWidget):
             filtered.append(entry)
         return filtered
 
-    def _apply_filters(self, all_entries: list[dict] | None = None):
+    def _apply_filters(self, all_entries: list[dict] | None = None, force_rebind: bool = False):
         if all_entries is None:
-            all_entries = self.history_manager.get_all()
+            all_entries = self.history_manager.get_all_ref()
 
         filtered = self._filter_entries(all_entries)
-        self._populate_list(filtered)
+        self._populate_list(filtered, force_rebind=force_rebind)
 
         if not all_entries:
             self.empty_card.set_state(
@@ -520,31 +669,120 @@ class HistoryTab(QWidget):
         self.search_input.blockSignals(False)
         self._apply_filters()
 
-    def _populate_list(self, entries: list[dict]):
+    def _attach_card_widget(self, item: QListWidgetItem, entry: dict, exists_cache: dict | None = None):
+        card = HistoryItemWidget(entry, self.translator, parent=self.history_list, exists_cache=exists_cache)
+        card.redownload_requested.connect(self.redownload)
+        card.open_file_requested.connect(self.open_file)
+        card.copy_link_requested.connect(self.copy_link)
+        card.remove_requested.connect(self.remove_entry)
+        self.history_list.setItemWidget(item, card)
+        return card
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.history_list.count() > _INITIAL_MATERIALIZE:
+            QTimer.singleShot(0, self._on_history_scroll)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self.history_list.count() > _INITIAL_MATERIALIZE:
+            QTimer.singleShot(0, self._on_history_scroll)
+
+    def _on_history_scroll(self, _value: int = 0):
+        count = self.history_list.count()
+        if count == 0:
+            return
+        top_idx = self.history_list.indexAt(QPoint(4, 4)).row()
+        if top_idx < 0:
+            top_idx = max(0, min(count - 1, self.history_list.verticalScrollBar().value()))
+        vp_h = self.history_list.viewport().height()
+        vis_count = max(_INITIAL_MATERIALIZE, (vp_h // 82) + 6)
+        start = max(0, top_idx - 3)
+        end = min(count, top_idx + vis_count)
+
+        exists_cache: dict[str, bool] = {}
         self.history_list.setUpdatesEnabled(False)
         try:
-            self.history_list.clear()
-            for entry in entries:
-                item = QListWidgetItem(self.history_list)
-                item.setData(Qt.ItemDataRole.UserRole, entry)
-                card = HistoryItemWidget(entry, self.translator, parent=self.history_list)
-                card.redownload_requested.connect(self.redownload)
-                card.open_file_requested.connect(self.open_file)
-                card.copy_link_requested.connect(self.copy_link)
-                card.remove_requested.connect(self.remove_entry)
-                item.setSizeHint(card.sizeHint())
-                self.history_list.addItem(item)
-                self.history_list.setItemWidget(item, card)
+            for idx in range(start, end):
+                item = self.history_list.item(idx)
+                if item is not None and self.history_list.itemWidget(item) is None:
+                    entry = item.data(Qt.ItemDataRole.UserRole)
+                    if isinstance(entry, dict):
+                        self._attach_card_widget(item, entry, exists_cache=exists_cache)
         finally:
             self.history_list.setUpdatesEnabled(True)
-        self._sync_selection_states()
 
-    def _sync_selection_states(self):
+    def _populate_list(self, entries: list[dict], force_rebind: bool = False):
+        needed = len(entries)
+        existing = self.history_list.count()
+        exists_cache: dict[str, bool] = {}
+
+        self.history_list.setUpdatesEnabled(False)
+        self.history_list.blockSignals(True)
+        try:
+            while existing > needed:
+                existing -= 1
+                item = self.history_list.item(existing)
+                widget = self.history_list.itemWidget(item)
+                if widget in self._selected_widgets:
+                    self._selected_widgets.discard(widget)
+                self.history_list.takeItem(existing)
+                if widget is not None:
+                    widget.deleteLater()
+
+            overlap = min(existing, needed)
+            for idx in range(overlap):
+                entry = entries[idx]
+                item = self.history_list.item(idx)
+                old_entry = item.data(Qt.ItemDataRole.UserRole)
+                item.setSelected(False)
+                card = self.history_list.itemWidget(item)
+                if isinstance(card, HistoryItemWidget):
+                    card.set_selected(False)
+                    if force_rebind or old_entry is not entry:
+                        item.setData(Qt.ItemDataRole.UserRole, entry)
+                        card.set_entry(entry, exists_cache=exists_cache, refresh_tooltips=force_rebind)
+                else:
+                    if force_rebind or old_entry is not entry:
+                        item.setData(Qt.ItemDataRole.UserRole, entry)
+                    if idx < _INITIAL_MATERIALIZE:
+                        self._attach_card_widget(item, entry, exists_cache=exists_cache)
+
+            for idx in range(overlap, needed):
+                entry = entries[idx]
+                item = QListWidgetItem(self.history_list)
+                item.setData(Qt.ItemDataRole.UserRole, entry)
+                item.setSizeHint(_HISTORY_CARD_SIZE)
+                self.history_list.addItem(item)
+                if idx < _INITIAL_MATERIALIZE:
+                    self._attach_card_widget(item, entry, exists_cache=exists_cache)
+
+            self._selected_widgets.clear()
+        finally:
+            self.history_list.blockSignals(False)
+            self.history_list.setUpdatesEnabled(True)
+
+    def update_theme_icons(self, is_dark: bool):
         for i in range(self.history_list.count()):
             item = self.history_list.item(i)
             widget = self.history_list.itemWidget(item)
             if isinstance(widget, HistoryItemWidget):
-                widget.set_selected(item.isSelected())
+                widget.update_theme_icons(is_dark)
+
+    def _sync_selection_states(self):
+        new_selected: set[HistoryItemWidget] = set()
+        for item in self.history_list.selectedItems():
+            widget = self.history_list.itemWidget(item)
+            if widget is None:
+                entry = item.data(Qt.ItemDataRole.UserRole)
+                if isinstance(entry, dict):
+                    widget = self._attach_card_widget(item, entry)
+            if isinstance(widget, HistoryItemWidget):
+                new_selected.add(widget)
+                widget.set_selected(True)
+        for old_widget in self._selected_widgets - new_selected:
+            old_widget.set_selected(False)
+        self._selected_widgets = new_selected
 
     def _update_stats(self, entries):
         """Update statistics badge."""

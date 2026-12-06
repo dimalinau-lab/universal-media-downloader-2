@@ -115,16 +115,44 @@ def apply_installer_update(installer_path: str) -> bool:
         return False
 
 
+def build_onedir_updater_script(
+    pid: int,
+    source_dir: str,
+    target_dir: str,
+    launch_exe: str,
+    launch_args: list[str] | None = None,
+) -> str:
+    """Генерирует Windows .cmd-скрипт, обновляющий onedir-сборку после выхода текущего процесса."""
+    args_str = " ".join(f'"{a}"' for a in (launch_args or []))
+    return (
+        "@echo off\r\n"
+        "setlocal\r\n"
+        f'set "PID={int(pid)}"\r\n'
+        f'set "SRC={source_dir}"\r\n'
+        f'set "DST={target_dir}"\r\n'
+        f'set "EXE={launch_exe}"\r\n'
+        ":wait_loop\r\n"
+        'tasklist /FI "PID eq %PID%" 2>NUL | findstr /R "\\<%PID%\\>" >NUL\r\n'
+        "if not errorlevel 1 (\r\n"
+        "    timeout /t 1 /nobreak >NUL\r\n"
+        "    goto wait_loop\r\n"
+        ")\r\n"
+        'robocopy "%SRC%" "%DST%" /E /IS /IT /R:5 /W:1 /XD data logs updates downloads >NUL\r\n'
+        'rmdir /S /Q "%SRC%" >NUL 2>&1\r\n'
+        f'start "" "%EXE%" {args_str}\r\n'
+        'del "%~f0"\r\n'
+    )
+
+
 def apply_portable_update(new_file_path: str) -> bool:
     """
     Выполняет обновление для портативной версии:
     1. Если запущено из исходного кода Python (dev-режим): защищает системный python.exe,
        сохраняет файл в папку загрузок/темп и предлагает открыть её.
-    2. Если запущено в скомпилированном виде (frozen): производит In-place Atomic Swap:
-       - Если ZIP: извлекает исполняемый .exe
-       - Переименовывает running exe -> exe.old
-       - Перемещает скачанный файл -> running exe
-       - Запускает новый процесс и завершает текущий
+    2. Если запущено в скомпилированном виде (frozen):
+       - Для onedir-сборки (наличие _internal) запускает внешний updater-скрипт после выхода процесса,
+         чтобы избежать блокировки загруженных DLL/PYD.
+       - Для одиночного EXE выполняет In-place Atomic Swap (exe -> exe.old, new -> exe).
     """
     if not getattr(sys, 'frozen', False):
         logger.info(f"Dev-режим: обновление скачано в {new_file_path}")
@@ -145,12 +173,14 @@ def apply_portable_update(new_file_path: str) -> bool:
             os.startfile(folder)
         return True
 
+    old_exe = ""
     try:
         current_exe = sys.executable
         base_dir = os.path.dirname(os.path.abspath(current_exe))
+        is_onedir = os.path.isdir(os.path.join(base_dir, '_internal'))
 
         if new_file_path.lower().endswith('.zip'):
-            staging_dir = os.path.join(tempfile.gettempdir(), f"umd_update_{int(time.time())}")
+            staging_dir = tempfile.mkdtemp(prefix="umd_update_")
             with zipfile.ZipFile(new_file_path, 'r') as zf:
                 zf.extractall(staging_dir)
             extracted_exes = []
@@ -161,23 +191,33 @@ def apply_portable_update(new_file_path: str) -> bool:
             if extracted_exes:
                 new_exe = extracted_exes[0]
                 new_dir = os.path.dirname(new_exe)
-                # Если в архиве присутствует каталог зависимостей _internal (режим PyInstaller onedir)
                 internal_src = os.path.join(new_dir, '_internal')
-                if os.path.isdir(internal_src) and is_dir_writable(base_dir):
-                    internal_dst = os.path.join(base_dir, '_internal')
-                    internal_old = os.path.join(base_dir, '_internal.old')
-                    if os.path.exists(internal_old):
-                        shutil.rmtree(internal_old, ignore_errors=True)
-                    if os.path.exists(internal_dst):
+                if os.path.isdir(internal_src) or is_onedir:
+                    # Переименовываем/подготавливаем exe под текущее имя, если в архиве оно отличается
+                    target_exe_in_stage = os.path.join(new_dir, os.path.basename(current_exe))
+                    if os.path.abspath(new_exe).lower() != os.path.abspath(target_exe_in_stage).lower():
                         try:
-                            os.rename(internal_dst, internal_old)
-                        except Exception as e:
-                            logger.warning(f"Не удалось переименовать _internal в _internal.old: {e}")
-                    try:
-                        shutil.copytree(internal_src, internal_dst, dirs_exist_ok=True)
-                    except Exception as e:
-                        logger.warning(f"Ошибка копирования _internal: {e}")
+                            shutil.copy2(new_exe, target_exe_in_stage)
+                        except Exception:
+                            pass
+                    script_text = build_onedir_updater_script(
+                        pid=os.getpid(),
+                        source_dir=new_dir,
+                        target_dir=base_dir,
+                        launch_exe=current_exe,
+                        launch_args=sys.argv[1:],
+                    )
+                    fd, script_path = tempfile.mkstemp(prefix="umd_updater_", suffix=".cmd")
+                    with os.fdopen(fd, 'w', encoding='utf-8') as sf:
+                        sf.write(script_text)
+                    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                    subprocess.Popen(['cmd.exe', '/c', script_path], creationflags=flags)
+                    app = QApplication.instance()
+                    if app:
+                        app.quit()
+                    return True
                 new_file_path = new_exe
+
         old_exe = current_exe + ".old"
         if os.path.exists(old_exe):
             try:
@@ -194,7 +234,7 @@ def apply_portable_update(new_file_path: str) -> bool:
         return True
     except Exception as e:
         logger.error(f"Ошибка atomic swap для портативной версии: {e}")
-        if os.path.exists(old_exe) and not os.path.exists(current_exe):
+        if old_exe and os.path.exists(old_exe) and not os.path.exists(current_exe):
             try:
                 os.rename(old_exe, current_exe)
             except Exception:

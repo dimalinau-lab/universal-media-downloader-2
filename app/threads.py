@@ -20,16 +20,33 @@ class _LazyYtDlp:
                 submodule = importlib.import_module(f"yt_dlp.{name}")
                 setattr(_LazyYtDlp._module, name, submodule)
                 return submodule
-            except ImportError:
-                raise AttributeError(f"module 'yt_dlp' has no attribute '{name}'")
+            except ImportError as err:
+                raise AttributeError(f"module 'yt_dlp' has no attribute '{name}'") from err
 
 yt_dlp = _LazyYtDlp()
 import threading
-import concurrent.futures
 import re
 from urllib.parse import urlparse, parse_qs, urlencode, urlunparse
 from .stream_helper import StreamResolverHelper
 from .path_manager import get_aria2c_path, get_downloads_dir, get_data_dir
+
+
+class _LazyModule:
+    def __init__(self, module_name: str):
+        self._module_name = module_name
+        self._module = None
+
+    def _load(self):
+        if self._module is None:
+            import importlib
+            self._module = importlib.import_module(self._module_name)
+        return self._module
+
+    def __getattr__(self, name):
+        return getattr(self._load(), name)
+
+
+concurrent_futures = _LazyModule('concurrent.futures')
 
 
 def is_youtube_mix_url(url: str) -> bool:
@@ -77,11 +94,61 @@ def clean_ansi(text: str) -> str:
     return re.sub(r'\s+', ' ', s).strip()
 from PyQt6.QtCore import QRunnable, pyqtSignal, QObject
 from PyQt6.QtGui import QImage
-import requests
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+
+requests = _LazyModule('requests')
 
 logger = logging.getLogger(__name__)
+
+class SettingsSnapshot:
+    """Потокобезопасный снимок QSettings для фоновых потоков QRunnable."""
+
+    def __init__(self, settings):
+        self._data: dict = {}
+        if isinstance(settings, SettingsSnapshot):
+            self._data = dict(settings._data)
+        elif isinstance(settings, dict):
+            self._data = dict(settings)
+        elif settings is not None and hasattr(settings, 'allKeys'):
+            try:
+                for key in settings.allKeys():
+                    self._data[key] = settings.value(key)
+            except Exception:
+                pass
+
+    def value(self, key: str, default=None, type=None):
+        val = self._data.get(key, default)
+        if val is None:
+            return default
+        if type is bool:
+            if isinstance(val, bool):
+                return val
+            if isinstance(val, str):
+                return val.strip().lower() in ('1', 'true', 'yes', 'on')
+            return bool(val)
+        if type is int:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return default if isinstance(default, int) else 0
+        if type is float:
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                return default if isinstance(default, float) else 0.0
+        if type is str:
+            return str(val)
+        return val
+
+
+def _request_with_tls_fallback(session, method: str, url: str, **kwargs):
+    """Выполняет HTTP-запрос с verify=True и безопасным fallback только при SSLError CDN."""
+    import requests as _real_requests
+    try:
+        return session.request(method, url, verify=True, **kwargs)
+    except _real_requests.exceptions.SSLError as ssl_err:
+        logger.warning(f"[TLS] Ошибка проверки сертификата для {url} ({ssl_err}), повтор с verify=False")
+        return session.request(method, url, verify=False, **kwargs)
+
 
 _http_session = None
 
@@ -89,7 +156,10 @@ _http_session = None
 def get_http_session():
     global _http_session
     if _http_session is None:
-        _http_session = requests.Session()
+        import requests as _real_requests
+        from requests.adapters import HTTPAdapter
+        from urllib3.util.retry import Retry
+        _http_session = _real_requests.Session()
         retry_strategy = Retry(
             total=3,
             backoff_factor=0.5,
@@ -238,7 +308,7 @@ class InfoWorker(QRunnable):
     def __init__(self, url, settings, headers=None, referer=None, cookies=None):
         super().__init__()
         self.url = url
-        self.settings = settings
+        self.settings = SettingsSnapshot(settings)
         self.headers = headers or {}
         self.referer = referer
         self.cookies = cookies or {}
@@ -254,14 +324,15 @@ class InfoWorker(QRunnable):
                 try:
                     s_head = requests.Session()
                     s_head.trust_env = False
-                    h_resp = s_head.head(
+                    h_resp = _request_with_tls_fallback(
+                        s_head,
+                        'HEAD',
                         self.url,
                         headers={
                             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
                             'Referer': info_referer,
                             'Origin': info_referer.rstrip('/')
                         },
-                        verify=False,
                         timeout=4,
                         allow_redirects=True
                     )
@@ -414,7 +485,7 @@ class InfoWorker(QRunnable):
                         info = ydl.extract_info(self.url, download=False)
                         if not info:
                             real_err = info_logger.last_error or "yt-dlp не смог извлечь информацию о видео (контент недоступен или неподдерживаемый URL)"
-                            raise Exception(real_err)
+                            raise Exception(real_err) from None
                         try:
                             self.signals.info_fetched.emit(info)
                         except RuntimeError:
@@ -509,7 +580,7 @@ class DownloadWorker(QRunnable):
     def __init__(self, task, settings, ffmpeg_path, translator):
         super().__init__()
         self.task = task
-        self.settings = settings
+        self.settings = SettingsSnapshot(settings)
         self.ffmpeg_path = ffmpeg_path
         self.translator = translator
         self.signals = WorkerSignals()
@@ -1279,7 +1350,7 @@ class DownloadWorker(QRunnable):
                                 if not rescued:
                                     raise yt_dlp.utils.DownloadError(
                                         "YouTube заблокировал анонимное скачивание (HTTP 403). Для этого видео требуются cookies (включите в Настройках)."
-                                    )
+                                    ) from prog_err
                             else:
                                 raise prog_err
                     else:
@@ -1387,6 +1458,7 @@ class DownloadWorker(QRunnable):
         target_path = raw_target if raw_target.endswith(('.mp4', '.mkv', '.webm')) else f"{raw_target}.mp4"
         part_path = target_path + '.part'
 
+        from requests.adapters import HTTPAdapter
         session = requests.Session()
         session.trust_env = False
         adapter = HTTPAdapter(pool_connections=4, pool_maxsize=16)
@@ -1400,13 +1472,13 @@ class DownloadWorker(QRunnable):
             headers.update(task_headers)
 
         # 1. Проверяем URL и при необходимости выполняем каскадный fallback при 404
-        r = session.get(self.task.url, headers=headers, stream=True, verify=False, timeout=15)
+        r = _request_with_tls_fallback(session, 'GET', self.task.url, headers=headers, stream=True, timeout=15)
         if r.status_code == 404 and any(d in self.task.url for d in ('solodcdn', 'kodik')):
             for fallback_h in ['720', '480', '360']:
                 if f'/{fallback_h}.mp4' not in self.task.url:
                     fb_url = re.sub(r'/\d{1,4}\.mp4', f'/{fallback_h}.mp4', self.task.url)
                     logger.info(f"[Kodik] Пробуем доступное качество {fallback_h}p вместо 404: {fb_url}")
-                    r_fb = session.get(fb_url, headers=headers, stream=True, verify=False, timeout=15)
+                    r_fb = _request_with_tls_fallback(session, 'GET', fb_url, headers=headers, stream=True, timeout=15)
                     if r_fb.status_code in (200, 206):
                         self.task.url = fb_url
                         if not getattr(self.task, 'audio_only', False):
@@ -1472,7 +1544,7 @@ class DownloadWorker(QRunnable):
                         c_headers['Range'] = f'bytes={req_start}-{req_end}'
                         if cookie_header and 'Cookie' not in c_headers:
                             c_headers['Cookie'] = cookie_header
-                        with session.get(self.task.url, headers=c_headers, stream=True, verify=False, timeout=15) as resp:
+                        with _request_with_tls_fallback(session, 'GET', self.task.url, headers=c_headers, stream=True, timeout=15) as resp:
                             if resp.status_code not in (200, 206):
                                 raise Exception(f"HTTP {resp.status_code}")
                             mode = 'ab' if existing_len > 0 else 'wb'
@@ -1503,7 +1575,7 @@ class DownloadWorker(QRunnable):
                 return False
 
             try:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=num_chunks) as executor:
+                with concurrent_futures.ThreadPoolExecutor(max_workers=num_chunks) as executor:
                     futures = [
                         executor.submit(_download_single_chunk, i, s, e)
                         for i, (s, e) in enumerate(chunk_ranges)
@@ -1577,11 +1649,11 @@ class DownloadWorker(QRunnable):
             if existing_bytes > 0:
                 headers_single['Range'] = f'bytes={existing_bytes}-'
 
-            r = session.get(self.task.url, headers=headers_single, stream=True, verify=False, timeout=15)
+            r = _request_with_tls_fallback(session, 'GET', self.task.url, headers=headers_single, stream=True, timeout=15)
             if r.status_code not in (200, 206):
                 headers_single.pop('Range', None)
                 existing_bytes = 0
-                r = session.get(self.task.url, headers=headers_single, stream=True, verify=False, timeout=15)
+                r = _request_with_tls_fallback(session, 'GET', self.task.url, headers=headers_single, stream=True, timeout=15)
             r.raise_for_status()
 
             mode = 'ab' if existing_bytes > 0 else 'wb'

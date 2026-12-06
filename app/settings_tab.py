@@ -110,6 +110,27 @@ PLATFORM_QUALITY_KEYS = {
     'Pinterest': 'quality_pinterest',
 }
 
+_PLATFORM_PIXMAP_CACHE: dict[str, QPixmap] = {}
+_LOGOS_DIR = os.path.join(os.path.dirname(__file__), '..', 'assets', 'logos')
+_LOGO_FNAME_MAP = {
+    'YouTube': 'youtube.png',
+    'RuTube': 'rutube.png',
+    'TikTok': 'tiktok.png',
+    'Instagram': 'instagram.png',
+    'VK': 'vk.png',
+    'PornHub': 'pornhub.png',
+    'Facebook': 'facebook.png',
+    'X (Twitter)': 'x_(twitter).png',
+    'Kinopoisk': 'kinopoisk.png',
+    'KinoPub / Rezka': 'hdrezka.png',
+    'KinoPub': 'hdrezka.png',
+    'AnimeGO': 'animego.png',
+    'Lampa (vi3000)': 'lampa.png',
+    'Twitch': 'twitch.png',
+    'Kick': 'kick.png',
+    'Pinterest': 'pinterest.png',
+}
+
 
 class DelayedToolTipFilter(QObject):
     """Обеспечивает задержку появления всплывающей подсказки (~1.8-2 сек) при наведении курсора"""
@@ -1175,34 +1196,21 @@ class SettingsTab(QWidget):
         h.setContentsMargins(0, 0, 0, 0)
         h.setSpacing(8)
         pic = QLabel()
-        logos_dir = os.path.join(os.path.dirname(__file__), '..', 'assets', 'logos')
-        fname_map = {
-            'YouTube': 'youtube.png',
-            'RuTube': 'rutube.png',
-            'TikTok': 'tiktok.png',
-            'Instagram': 'instagram.png',
-            'VK': 'vk.png',
-            'PornHub': 'pornhub.png',
-            'Facebook': 'facebook.png',
-            'X (Twitter)': 'x_(twitter).png',
-            'Kinopoisk': 'kinopoisk.png',
-            'KinoPub / Rezka': 'hdrezka.png',
-            'KinoPub': 'hdrezka.png',
-            'AnimeGO': 'animego.png',
-            'Lampa (vi3000)': 'lampa.png',
-            'Twitch': 'twitch.png',
-            'Kick': 'kick.png',
-            'Pinterest': 'pinterest.png'
-        }
-        fpath = os.path.join(logos_dir, fname_map.get(name, ''))
-        if os.path.exists(fpath):
-            pm = QPixmap(fpath)
-            if not pm.isNull():
-                pic.setPixmap(pm.scaled(
-                    18, 18,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                ))
+        scaled_pm = _PLATFORM_PIXMAP_CACHE.get(name)
+        if scaled_pm is None:
+            fname = _LOGO_FNAME_MAP.get(name, '')
+            fpath = os.path.join(_LOGOS_DIR, fname) if fname else ''
+            if fpath and os.path.exists(fpath):
+                pm = QPixmap(fpath)
+                if not pm.isNull():
+                    scaled_pm = pm.scaled(
+                        18, 18,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation
+                    )
+                    _PLATFORM_PIXMAP_CACHE[name] = scaled_pm
+        if scaled_pm is not None:
+            pic.setPixmap(scaled_pm)
         lbl = QLabel(f"{name}:")
         h.addWidget(pic)
         h.addWidget(lbl)
@@ -1611,6 +1619,10 @@ class SettingsTab(QWidget):
         )
         if not path:
             return
+        if getattr(self.parent_window, '_history_manager', None) is not None:
+            self.parent_window._history_manager.flush()
+        elif getattr(self.parent_window, '_history_page', None) and hasattr(self.parent_window._history_page, 'history_manager'):
+            self.parent_window._history_page.history_manager.flush()
         ok, res = export_app_backup(self.settings, get_data_dir(), path)
         if ok:
             QMessageBox.information(
@@ -1638,6 +1650,8 @@ class SettingsTab(QWidget):
             if getattr(self.parent_window, '_history_page', None):
                 self.parent_window._history_page.history_manager._load()
                 self.parent_window._history_page.load_history()
+            elif getattr(self.parent_window, '_history_manager', None) is not None:
+                self.parent_window._history_manager._load()
             QMessageBox.information(
                 self,
                 self.translator.translate('success', 'Успешно'),
@@ -1851,7 +1865,23 @@ class SettingsTab(QWidget):
 
     def update_status_indicators(self):
         """Обновляет индикаторы Deno, FFmpeg и Playwright с устойчивыми к смене темы стилями."""
-        deno_installed = bool(shutil.which('deno') or os.path.exists(os.path.expanduser('~/.deno/bin/deno.exe')))
+        env_cache = getattr(self, '_env_status_cache', None)
+        if env_cache is None:
+            import importlib.util
+            deno_installed = bool(shutil.which('deno') or os.path.exists(os.path.expanduser('~/.deno/bin/deno.exe')))
+            ffmpeg_ok = bool(hasattr(self.parent_window, 'ffmpeg_path') and self.parent_window.ffmpeg_path and os.path.exists(self.parent_window.ffmpeg_path))
+            has_playwright = importlib.util.find_spec('playwright') is not None
+            has_edge_or_chrome = any(os.path.exists(p) for p in [
+                os.path.join(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+                os.path.join(os.environ.get('ProgramFiles', 'C:\\Program Files'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+                os.path.join(os.environ.get('ProgramFiles', 'C:\\Program Files'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
+                os.path.join(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'), 'Google', 'Chrome', 'Application', 'chrome.exe')
+            ]) or bool(shutil.which('msedge') or shutil.which('chrome'))
+            env_cache = (deno_installed, ffmpeg_ok, has_playwright, has_edge_or_chrome)
+            self._env_status_cache = env_cache
+        else:
+            deno_installed, ffmpeg_ok, has_playwright, has_edge_or_chrome = env_cache
+
         if hasattr(self, 'lbl_deno_icon') and hasattr(self, 'lbl_deno_status'):
             if deno_installed:
                 self.lbl_deno_icon.setIcon(FluentIcon.ACCEPT.colored(QColor('#107c41'), QColor('#10b981')))
@@ -1870,7 +1900,6 @@ class SettingsTab(QWidget):
         if hasattr(self, 'btn_copy_deno_cmd'):
             self.btn_copy_deno_cmd.setVisible(not deno_installed)
 
-        ffmpeg_ok = bool(hasattr(self.parent_window, 'ffmpeg_path') and self.parent_window.ffmpeg_path and os.path.exists(self.parent_window.ffmpeg_path))
         if hasattr(self, 'lbl_ff_icon') and hasattr(self, 'lbl_ff_status'):
             if ffmpeg_ok:
                 self.lbl_ff_icon.setIcon(FluentIcon.ACCEPT.colored(QColor('#107c41'), QColor('#10b981')))
@@ -1885,21 +1914,6 @@ class SettingsTab(QWidget):
             f.setBold(True)
             self.lbl_ff_status.setFont(f)
             self._polish_widget(self.lbl_ff_status)
-
-        # Playwright & Edge/Chromium статус (сниффер)
-        has_playwright = False
-        try:
-            import playwright  # noqa: F401
-            has_playwright = True
-        except ImportError:
-            pass
-
-        has_edge_or_chrome = any(os.path.exists(p) for p in [
-            os.path.join(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-            os.path.join(os.environ.get('ProgramFiles', 'C:\\Program Files'), 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
-            os.path.join(os.environ.get('ProgramFiles', 'C:\\Program Files'), 'Google', 'Chrome', 'Application', 'chrome.exe'),
-            os.path.join(os.environ.get('ProgramFiles(x86)', 'C:\\Program Files (x86)'), 'Google', 'Chrome', 'Application', 'chrome.exe')
-        ]) or bool(shutil.which('msedge') or shutil.which('chrome'))
 
         if hasattr(self, 'lbl_playwright_icon') and hasattr(self, 'lbl_playwright_status'):
             if has_playwright and has_edge_or_chrome:

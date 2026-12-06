@@ -3,6 +3,11 @@ import json
 import logging
 from PyQt6.QtCore import QObject, pyqtSignal
 
+try:
+    import orjson as _orjson
+except ImportError:
+    _orjson = None
+
 logger = logging.getLogger(__name__)
 
 
@@ -27,6 +32,9 @@ class Translator(QObject):
     def _read_json(self, path, silent_if_missing=False):
         if os.path.exists(path):
             try:
+                if _orjson is not None:
+                    with open(path, 'rb') as f:
+                        return _orjson.loads(f.read())
                 with open(path, 'r', encoding='utf-8') as f:
                     return json.load(f)
             except Exception as e:

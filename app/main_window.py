@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
                              QFrame, QApplication, QDialog,
                              QSystemTrayIcon, QMenu, QButtonGroup, QAbstractItemView)
 from PyQt6.QtCore import Qt, QSettings, QThreadPool, QTimer, QSize, pyqtSignal
-from PyQt6.QtGui import (QIcon, QDropEvent, QMovie, QAction,
+from PyQt6.QtGui import (QIcon, QDropEvent, QAction,
                          QDragEnterEvent, QDragLeaveEvent, QDragMoveEvent,
                          QShortcut, QKeySequence)
 
@@ -182,7 +182,7 @@ class DragOverlayWidget(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, translator: Translator, settings: QSettings):
+    def __init__(self, translator: Translator, settings: QSettings, apply_icons: bool = True):
         super().__init__()
         self.translator = translator
         self.settings = settings
@@ -197,10 +197,18 @@ class MainWindow(QMainWindow):
         self.thread_pool.setMaxThreadCount(max(parallel_downloads + 6, 8))
         self.download_manager = DownloadManager(self.settings, self.ffmpeg_path, self.thread_pool, self.translator, parent=self)
         self._update_checker = None
+        self._history_manager = None
         self._filter_debounce_timer = QTimer(self)
         self._filter_debounce_timer.setSingleShot(True)
         self._filter_debounce_timer.setInterval(30)
         self._filter_debounce_timer.timeout.connect(self.apply_downloads_filter)
+
+        self._disk_space_timer = QTimer(self)
+        self._disk_space_timer.setSingleShot(True)
+        self._disk_space_timer.setInterval(120)
+        self._disk_space_timer.timeout.connect(self.update_disk_space)
+
+        self._platform_filter_populated = False
 
         self.bot_manager = TelegramBotManager(self.settings)
         self.download_manager.bot_manager = self.bot_manager
@@ -213,7 +221,8 @@ class MainWindow(QMainWindow):
 
         self.initUI()
         self.connect_signals()
-        self.update_theme_icons()
+        if apply_icons:
+            self.update_theme_icons()
         self.setAcceptDrops(True)
         self.translator.language_changed.connect(self.update_translations)
 
@@ -239,6 +248,10 @@ class MainWindow(QMainWindow):
         return shutil.which('ffprobe')
 
     def check_ffmpeg(self):
+        cached_verified = self.settings.value('verified_ffmpeg_path', '')
+        if cached_verified and os.path.isfile(cached_verified):
+            return cached_verified
+
         project_root = os.path.dirname(os.path.abspath(__file__))
         candidates = [
             os.path.join(project_root, '..', 'assets', 'ffmpeg', 'bin', 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'),
@@ -305,7 +318,9 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(940, 520)
 
         current_theme = self.settings.value('theme', 'dark')
-        setTheme(Theme.DARK if current_theme == 'dark' else Theme.LIGHT)
+        want_dark = (current_theme == 'dark')
+        if isDarkTheme() != want_dark:
+            setTheme(Theme.DARK if want_dark else Theme.LIGHT)
 
         central_widget = QWidget()
         self.setCentralWidget(central_widget)
@@ -375,33 +390,25 @@ class MainWindow(QMainWindow):
         nav_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         self.btn_downloads = QPushButton(self.translator.translate('loader_tab_title'))
-        self.btn_downloads.setIcon(FluentIcon.DOWNLOAD.icon())
         self.btn_downloads.setObjectName('NavButton')
 
         self.btn_history = QPushButton(self.translator.translate('history', 'History'))
-        self.btn_history.setIcon(FluentIcon.HISTORY.icon())
         self.btn_history.setObjectName('NavButton')
 
         self.btn_files = QPushButton(self.translator.translate('files_tab', 'Файлы'))
-        self.btn_files.setIcon(FluentIcon.FOLDER.icon())
         self.btn_files.setObjectName('NavButton')
 
         self.btn_settings = QPushButton(self.translator.translate('settings'))
-        self.btn_settings.setIcon(FluentIcon.SETTING.icon())
         self.btn_settings.setObjectName('NavButton')
 
         self.btn_about = QPushButton(self.translator.translate('about'))
-        self.btn_about.setIcon(FluentIcon.INFO.icon())
         self.btn_about.setObjectName('NavButton')
 
         self.btn_telegram = QPushButton(self.translator.translate('tg_tab_title', 'Telegram Бот'))
-        self.btn_telegram.setIcon(FluentIcon.MESSAGE.icon())
         self.btn_telegram.setObjectName('NavButton')
         self.btn_telegram.setFixedSize(160, 40)
-        self.btn_telegram.setStyleSheet("text-align: left; padding-left: 15px;")
         for btn in [self.btn_downloads, self.btn_history, self.btn_files, self.btn_settings, self.btn_about]:
             btn.setFixedSize(160, 40)
-            btn.setStyleSheet("text-align: left; padding-left: 15px;")
 
         nav_layout.addWidget(self.btn_downloads)
         nav_layout.addWidget(self.btn_history)
@@ -478,11 +485,8 @@ class MainWindow(QMainWindow):
         qa_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
 
         self.btn_paste = PushButton(self.translator.translate('paste_from_clipboard', 'Paste'))
-        self.btn_paste.setIcon(FluentIcon.PASTE.icon())
         self.btn_import = PushButton(self.translator.translate('load_from_file'))
-        self.btn_import.setIcon(FluentIcon.FOLDER.icon())
         self.btn_quality = PushButton(self.translator.translate('open_quality_settings', 'Quality settings'))
-        self.btn_quality.setIcon(FluentIcon.SETTING.icon())
 
         qa_layout.addWidget(self.btn_paste)
         qa_layout.addWidget(self.btn_import)
@@ -551,7 +555,7 @@ class MainWindow(QMainWindow):
 
         ft_layout.addStretch(1)
 
-        self.btn_batch_quality = PushButton(FluentIcon.VIDEO, self.translator.translate('batch_quality_btn', 'Качество ▾'))
+        self.btn_batch_quality = PushButton(self.translator.translate('batch_quality_btn', 'Качество ▾'))
         self.btn_batch_quality.setFixedHeight(30)
         self.btn_batch_quality.setToolTip(self.translator.translate('batch_quality_tooltip', 'Изменить качество для всех нескачанных видео в очереди'))
         ft_layout.addWidget(self.btn_batch_quality)
@@ -559,7 +563,11 @@ class MainWindow(QMainWindow):
         self.platform_filter_combo = ComboBox()
         self.platform_filter_combo.setFixedHeight(30)
         self.platform_filter_combo.setMinimumWidth(145)
-        self._populate_platform_filter()
+        self.platform_filter_combo.addItem(
+            self.translator.translate('platform_all', 'Все платформы'),
+            icon=FluentIcon.GLOBE,
+            userData='all',
+        )
         ft_layout.addWidget(self.platform_filter_combo)
 
         self.search_downloads_input = SearchLineEdit()
@@ -709,10 +717,18 @@ class MainWindow(QMainWindow):
         self.update_disk_space()
 
     @property
+    def history_manager(self):
+        if self._history_manager is None:
+            from .history_tab import HistoryManager
+            from .path_manager import get_data_dir
+            self._history_manager = HistoryManager(get_data_dir())
+        return self._history_manager
+
+    @property
     def history_page(self):
         if self._history_page is None:
             from .history_tab import HistoryTab
-            self._history_page = HistoryTab(self.translator, self)
+            self._history_page = HistoryTab(self.translator, self, history_manager=self.history_manager)
             self._history_page.redownload_requested.connect(self._redownload_from_history)
             self._history_page.redownload_timerange_requested.connect(lambda u: self._redownload_from_history(u, force_timerange=True))
             if hasattr(self._history_page, 'go_downloads_requested'):
@@ -978,7 +994,6 @@ class MainWindow(QMainWindow):
         self.settings.setValue('theme', theme)
         self.settings.sync()
         ThemeManager(self.settings, self).apply_theme()
-        self.update_theme_icons()
         if self._settings_page and hasattr(self._settings_page, 'theme_combo'):
             self._settings_page.theme_combo.blockSignals(True)
             self._settings_page.set_combo_by_data(self._settings_page.theme_combo, theme)
@@ -1279,7 +1294,19 @@ class MainWindow(QMainWindow):
         item_widget.move_bottom_requested.connect(lambda: self.download_manager.move_task_to_bottom(task))
         item_widget.interactive_sniff_requested.connect(lambda: self.download_manager.start_interactive_sniffer(task))
 
+    def update_download_items_theme_icons(self, is_dark: bool):
+        for i in range(self.downloads_list.count()):
+            item = self.downloads_list.item(i)
+            widget = self.downloads_list.itemWidget(item)
+            if widget is not None and hasattr(widget, 'update_theme_icons'):
+                widget.update_theme_icons(is_dark)
+
+    def _ensure_platform_filter_populated(self):
+        if not self._platform_filter_populated:
+            self._populate_platform_filter()
+
     def add_download_item_widget(self, task):
+        self._ensure_platform_filter_populated()
         if not getattr(task, 'is_from_bot', False):
             task.is_from_bot = getattr(self, '_is_adding_from_bot', False)
         list_item = QListWidgetItem(self.downloads_list)
@@ -1288,8 +1315,17 @@ class MainWindow(QMainWindow):
 
         task.status_changed.connect(lambda status, t=task: self._on_task_status_changed(t, status))
         self.update_placeholder_visibility()
-        self.apply_downloads_filter()
-        self.update_disk_space()
+
+        filter_mode = getattr(self, 'current_filter_mode', 'all')
+        query = self.search_downloads_input.text().strip() if hasattr(self, 'search_downloads_input') else ""
+        selected_platform = self.platform_filter_combo.currentData() if hasattr(self, 'platform_filter_combo') else 'all'
+        if filter_mode == 'all' and not query and (not selected_platform or selected_platform == 'all'):
+            if hasattr(self, 'downloads_list_stack') and self.downloads_list_stack.currentWidget() is not self.downloads_list:
+                self.downloads_list_stack.setCurrentWidget(self.downloads_list)
+        else:
+            self.apply_downloads_filter()
+
+        self._disk_space_timer.start()
 
     def _sync_downloads_list_order(self):
         """Синхронизирует порядок карточек в QListWidget с очередью DownloadManager.tasks."""
@@ -1329,7 +1365,7 @@ class MainWindow(QMainWindow):
             self.downloads_list.takeItem(row)
         self.update_placeholder_visibility()
         self.apply_downloads_filter()
-        self.update_disk_space()
+        self._disk_space_timer.start()
 
     def clear_completed_items(self):
         tasks_to_remove = self.download_manager.get_completed_tasks()
@@ -1821,13 +1857,15 @@ class MainWindow(QMainWindow):
         self.page_stack.setCurrentIndex(0)
 
     def _save_to_history(self, task):
-        self.history_page.add_to_history(
+        self.history_manager.add_entry(
             url=task.url,
             title=task.title,
             platform=task.platform,
             status=task.status.value,
             file_path=task.final_filepath
         )
+        if self._history_page is not None:
+            self._history_page.load_history()
 
     def _on_bot_url_received(self, url_or_urls):
         """Обработчик ссылок, присланных из Telegram бота"""
@@ -1963,6 +2001,10 @@ class MainWindow(QMainWindow):
         if hasattr(self, 'bot_manager') and self.bot_manager:
             self.bot_manager.stop_bot()
         self.download_manager.stop_all()
+        if getattr(self, '_history_manager', None) is not None:
+            self._history_manager.flush()
+        elif getattr(self, '_history_page', None) and hasattr(self._history_page, 'history_manager'):
+            self._history_page.history_manager.flush()
         # Ожидаем завершения потоков не более 2 секунд во избежание зависания процесса
         self.thread_pool.waitForDone(2000)
         self.settings.sync()
@@ -2040,6 +2082,7 @@ class MainWindow(QMainWindow):
         self.apply_downloads_filter()
 
     def _populate_platform_filter(self):
+        self._platform_filter_populated = True
         curr_data = self.platform_filter_combo.currentData() if hasattr(self, 'platform_filter_combo') and self.platform_filter_combo.count() > 0 else 'all'
         self.platform_filter_combo.blockSignals(True)
         self.platform_filter_combo.clear()

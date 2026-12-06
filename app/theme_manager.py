@@ -1,29 +1,34 @@
 from PyQt6.QtCore import QSettings
 from PyQt6.QtWidgets import QApplication
 
-from qfluentwidgets import setTheme, Theme, setThemeColor
+from qfluentwidgets import setTheme, Theme, setThemeColor, isDarkTheme
 
 
 class ThemeManager:
     _accent_color_set = False
+    _dark_qss_cache = None
+    _light_qss_cache = None
 
     def __init__(self, settings: QSettings, window=None):
         self.settings = settings
         self.window = window
 
+    @classmethod
+    def ensure_base_theme(cls, settings: QSettings):
+        if not cls._accent_color_set:
+            setThemeColor('#005fb8')
+            cls._accent_color_set = True
+        want_dark = (settings.value('theme', 'dark') == 'dark')
+        if isDarkTheme() != want_dark:
+            setTheme(Theme.DARK if want_dark else Theme.LIGHT)
+
     def apply_theme(self):
         theme_str = self.settings.value('theme', 'dark')
+        want_dark = (theme_str == 'dark')
 
-        if not ThemeManager._accent_color_set:
-            setThemeColor('#005fb8')
-            ThemeManager._accent_color_set = True
+        self.ensure_base_theme(self.settings)
 
-        if theme_str == 'dark':
-            setTheme(Theme.DARK)
-            stylesheet = self.get_dark_theme()
-        else:
-            setTheme(Theme.LIGHT)
-            stylesheet = self.get_light_theme()
+        stylesheet = self.get_dark_theme() if want_dark else self.get_light_theme()
 
         target = self.window if self.window is not None else QApplication.instance()
         if target:
@@ -32,17 +37,27 @@ class ThemeManager:
         if self.window is not None:
             if hasattr(self.window, 'update_theme_icons'):
                 self.window.update_theme_icons()
+            if hasattr(self.window, '_history_page') and self.window._history_page:
+                if hasattr(self.window._history_page, 'update_theme_icons'):
+                    self.window._history_page.update_theme_icons(want_dark)
+            if hasattr(self.window, '_files_page') and self.window._files_page:
+                if hasattr(self.window._files_page, 'update_theme_icons'):
+                    self.window._files_page.update_theme_icons(want_dark)
+            if hasattr(self.window, 'update_download_items_theme_icons'):
+                self.window.update_download_items_theme_icons(want_dark)
             if hasattr(self.window, '_settings_page') and self.window._settings_page:
                 if hasattr(self.window._settings_page, 'update_theme_icons'):
                     self.window._settings_page.update_theme_icons()
-                if hasattr(self.window._settings_page, 'update_status_indicators'):
+                elif hasattr(self.window._settings_page, 'update_status_indicators'):
                     self.window._settings_page.update_status_indicators()
             if hasattr(self.window, '_about_page') and self.window._about_page:
                 if hasattr(self.window._about_page, 'update_theme_icons'):
                     self.window._about_page.update_theme_icons()
 
     def get_dark_theme(self):
-        return """
+        if ThemeManager._dark_qss_cache is not None:
+            return ThemeManager._dark_qss_cache
+        ThemeManager._dark_qss_cache = """
             #MainWindow, QDialog {
                 font-family: 'Segoe UI Variable', 'Segoe UI', 'Roboto', sans-serif;
                 font-size: 14px;
@@ -200,8 +215,17 @@ class ThemeManager:
 
             /* Тексты */
             QLabel, QCheckBox, QRadioButton { color: #ffffff; background: transparent; }
-            #TitleLabel, #AboutTitleLabel { font-weight: 600; font-size: 15px; }
-            #UrlLabel, #StatusLabelItem, #HintLabel, #EmptyListItem, #AboutVersionLabel { color: #a0a0a0; }
+            #TitleLabel, #AboutTitleLabel { font-weight: 600; font-size: 14px; color: #ffffff; }
+            #UrlLabel, #HintLabel, #EmptyListItem, #AboutVersionLabel { color: #a0a0a0; font-size: 12px; }
+            #StatusLabelItem { color: #c0c0c0; font-size: 13px; }
+            QToolButton#CardActionBtn {
+                background-color: transparent;
+                border: none;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QToolButton#CardActionBtn:hover { background-color: rgba(255, 255, 255, 0.09); }
+            QToolButton#CardActionBtn:pressed { background-color: rgba(255, 255, 255, 0.04); }
             #StatusLabelSuccess { color: #10b981 !important; font-weight: 600; }
             #StatusLabelWarning { color: #f59e0b !important; font-weight: 600; }
             #StatusLabelDanger { color: #ef4444 !important; font-weight: 600; }
@@ -272,7 +296,7 @@ class ThemeManager:
                 background-color: transparent;
                 color: #ffffff;
                 border: none;
-                padding: 8px 12px;
+                padding: 8px 12px 8px 15px;
                 text-align: left;
                 border-radius: 6px;
             }
@@ -350,9 +374,12 @@ class ThemeManager:
                 border: none;
             }
         """
+        return ThemeManager._dark_qss_cache
 
     def get_light_theme(self):
-        return """
+        if ThemeManager._light_qss_cache is not None:
+            return ThemeManager._light_qss_cache
+        ThemeManager._light_qss_cache = """
             #MainWindow, QDialog {
                 font-family: 'Segoe UI Variable', 'Segoe UI', 'Roboto', sans-serif;
                 font-size: 14px;
@@ -510,8 +537,17 @@ class ThemeManager:
 
             /* Тексты */
             QLabel, QCheckBox, QRadioButton { color: #000000; background: transparent; }
-            #TitleLabel, #AboutTitleLabel { font-weight: 600; font-size: 15px; }
-            #UrlLabel, #StatusLabelItem, #HintLabel, #EmptyListItem, #AboutVersionLabel { color: #606060; }
+            #TitleLabel, #AboutTitleLabel { font-weight: 600; font-size: 14px; color: #000000; }
+            #UrlLabel, #HintLabel, #EmptyListItem, #AboutVersionLabel { color: #606060; font-size: 12px; }
+            #StatusLabelItem { color: #444444; font-size: 13px; }
+            QToolButton#CardActionBtn {
+                background-color: transparent;
+                border: none;
+                border-radius: 6px;
+                padding: 4px;
+            }
+            QToolButton#CardActionBtn:hover { background-color: rgba(0, 0, 0, 0.06); }
+            QToolButton#CardActionBtn:pressed { background-color: rgba(0, 0, 0, 0.03); }
             #StatusLabelSuccess { color: #107c41 !important; font-weight: 600; }
             #StatusLabelWarning { color: #b45309 !important; font-weight: 600; }
             #StatusLabelDanger { color: #dc2626 !important; font-weight: 600; }
@@ -582,7 +618,7 @@ class ThemeManager:
                 background-color: transparent;
                 color: #000000;
                 border: none;
-                padding: 8px 12px;
+                padding: 8px 12px 8px 15px;
                 text-align: left;
                 border-radius: 6px;
             }
@@ -660,3 +696,4 @@ class ThemeManager:
                 border: none;
             }
         """
+        return ThemeManager._light_qss_cache

@@ -3,13 +3,10 @@ import re
 import queue
 import time
 import shutil
-import socket
-import urllib.parse
 import threading
 import logging
 import html
 import uuid
-from http.server import HTTPServer, SimpleHTTPRequestHandler
 
 class _LazyTelebot:
     _module = None
@@ -76,6 +73,7 @@ class TelegramBotManager:
         self._large_files = {}
         self._wifi_servers = []
         self._pin_attempts = {}
+        self._bot_username = None
 
         # Надежное хранилище авторизации и PIN в оперативной памяти (защита от сбоев синхронизации потоков)
         saved_admin = str(self.settings.value('tg_admin_chat_id', '') or '').strip()
@@ -176,6 +174,7 @@ class TelegramBotManager:
             self.stop_bot()
 
         self.current_token = token
+        self._bot_username = None
         import telebot as _tb
         _tb.apihelper.CONNECT_TIMEOUT = 15
         _tb.apihelper.READ_TIMEOUT = 45
@@ -257,9 +256,18 @@ class TelegramBotManager:
             # Диспетчеризация команд
             if text.startswith('/'):
                 cmd_parts = text.split(maxsplit=1)
-                cmd = cmd_parts[0].lower().replace('@' + (self.bot.get_me().username.lower() if self.bot and hasattr(self.bot, 'get_me') else ''), '')
+                raw_cmd = cmd_parts[0].lower()
+                if '@' in raw_cmd:
+                    if self._bot_username is None and self.bot and hasattr(self.bot, 'get_me'):
+                        try:
+                            me = self.bot.get_me()
+                            self._bot_username = (getattr(me, 'username', None) or '').lower()
+                        except Exception:
+                            self._bot_username = ''
+                    if self._bot_username:
+                        raw_cmd = raw_cmd.replace('@' + self._bot_username, '')
                 arg = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
-                self._dispatch_command(message, cmd, arg)
+                self._dispatch_command(message, raw_cmd, arg)
                 return
 
             # Поиск всех URL в тексте (поддержка пакетов ссылок)
@@ -883,7 +891,15 @@ class TelegramBotManager:
 
     def _start_wifi_share(self, file_path, chat_id):
         def _run():
+            import socket
+            import urllib.parse
+            from http.server import HTTPServer, BaseHTTPRequestHandler
+            httpd = None
             try:
+                if not os.path.isfile(file_path):
+                    self.send_message("Файл не найден для раздачи по Wi-Fi.")
+                    return
+
                 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 try:
                     s.connect(('10.255.255.255', 1))
@@ -893,19 +909,36 @@ class TelegramBotManager:
                 finally:
                     s.close()
 
-                port = 8998
-                file_dir = os.path.dirname(file_path)
                 filename = os.path.basename(file_path)
+                encoded = urllib.parse.quote(filename)
+                share_token = uuid.uuid4().hex[:16]
+                allowed_path = f"/{share_token}/{encoded}"
+                file_size = os.path.getsize(file_path)
 
-                class FileHandler(SimpleHTTPRequestHandler):
-                    def __init__(self, *args, **kwargs):
-                        super().__init__(*args, directory=file_dir, **kwargs)
+                class SingleFileHandler(BaseHTTPRequestHandler):
+                    def do_GET(self):
+                        req_path = self.path.split('?', 1)[0]
+                        if req_path != allowed_path:
+                            self.send_error(404, "Not Found")
+                            return
+                        try:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(file_size))
+                            self.send_header("Content-Disposition", f'attachment; filename="{encoded}"')
+                            self.end_headers()
+                            with open(file_path, 'rb') as f:
+                                shutil.copyfileobj(f, self.wfile, length=256 * 1024)
+                        except OSError:
+                            pass
+
                     def log_message(self, format, *args):
                         pass
 
-                httpd = HTTPServer(('0.0.0.0', port), FileHandler)
-                encoded = urllib.parse.quote(filename)
-                share_url = f"http://{lan_ip}:{port}/{encoded}"
+                httpd = HTTPServer(('0.0.0.0', 0), SingleFileHandler)
+                port = httpd.server_address[1]
+                self._wifi_servers.append(httpd)
+                share_url = f"http://{lan_ip}:{port}{allowed_path}"
 
                 self.send_message(
                     f"🌐 <b>Локальная раздача по Wi-Fi запущена!</b>\n\n"
@@ -913,14 +946,23 @@ class TelegramBotManager:
                     f"💡 <i>Телефон должен быть подключен к той же сети Wi-Fi. Ссылка активна 10 минут.</i>"
                 )
 
-                httpd.timeout = 600
+                httpd.timeout = 2.0
                 start_t = time.time()
                 while time.time() - start_t < 600 and self._is_running:
                     httpd.handle_request()
-                httpd.server_close()
             except Exception as e:
                 logger.error(f"[TelegramBot] Ошибка Wi-Fi раздачи: {e}")
                 self.send_message(f"Ошибка запуска Wi-Fi сервера: {e}")
+            finally:
+                if httpd is not None:
+                    try:
+                        self._wifi_servers.remove(httpd)
+                    except ValueError:
+                        pass
+                    try:
+                        httpd.server_close()
+                    except Exception:
+                        pass
 
         threading.Thread(target=_run, daemon=True).start()
 
@@ -1441,6 +1483,12 @@ class TelegramBotManager:
 
     def stop_bot(self):
         self._is_running = False
+        for srv in list(self._wifi_servers):
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+        self._wifi_servers.clear()
         if self.bot:
             try:
                 self.bot.stop_polling()
@@ -1448,3 +1496,4 @@ class TelegramBotManager:
                 pass
         self.bot = None
         self.current_token = None
+        self._bot_username = None

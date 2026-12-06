@@ -17,11 +17,6 @@ else:
 
 logger = logging.getLogger(__name__)
 
-try:
-    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-except ImportError:
-    AESGCM = None
-
 # Win32 DPAPI structures (standard cryptography, identical to yt-dlp)
 crypt32 = ctypes.WinDLL('crypt32.dll') if os.name == 'nt' else None
 kernel32 = ctypes.WinDLL('kernel32.dll') if os.name == 'nt' else None
@@ -279,7 +274,13 @@ def extract_cookies_live(browser_key: str, domain_filter: str = "") -> List[Dict
                         "secure": bool(row[5])
                     })
             else:
-                aesgcm = AESGCM(master_key) if (master_key and AESGCM) else None
+                aesgcm = None
+                if master_key:
+                    try:
+                        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+                        aesgcm = AESGCM(master_key)
+                    except ImportError:
+                        aesgcm = None
                 query = "SELECT host_key, name, encrypted_value, path, expires_utc, is_secure FROM cookies"
                 params = []
                 if domain_filter:

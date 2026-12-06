@@ -5,14 +5,15 @@ import logging
 import re
 import time
 import subprocess
-import requests
 from urllib.parse import urlparse
 
 from PyQt6.QtCore import QObject, pyqtSignal, QRunnable
 from PyQt6.QtWidgets import QMessageBox
 
 import threading
-from .threads import InfoWorker, DownloadWorker, ThumbnailWorker, UniversalSnifferWorker
+from .threads import InfoWorker, DownloadWorker, ThumbnailWorker, UniversalSnifferWorker, _LazyModule
+
+requests = _LazyModule('requests')
 from .download_task import (
     DownloadTask,
     estimate_task_filesize,
@@ -1244,7 +1245,44 @@ class DownloadManager(QObject):
         if m: return f"https://kick.com/video/{m.group(1)}"
         return u
 
+    _TRACKING_QUERY_PARAMS = frozenset({
+        'utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content',
+        'fbclid', 'yclid', 'gclid', 'si', 'pp', 'feature',
+    })
+
+    @classmethod
+    def _canonical_dedup_key(cls, url: str) -> str:
+        from urllib.parse import parse_qsl, urlencode, urlunparse
+        raw = (url or "").strip()
+        if not raw:
+            return ""
+        try:
+            parsed = urlparse(raw)
+            if not parsed.scheme or not parsed.netloc:
+                return raw
+            filtered_qs = [
+                (k, v)
+                for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+                if k.lower() not in cls._TRACKING_QUERY_PARAMS
+            ]
+            clean_path = parsed.path.rstrip('/') or '/'
+            return urlunparse((
+                parsed.scheme.lower(),
+                parsed.netloc.lower(),
+                clean_path,
+                parsed.params,
+                urlencode(filtered_qs),
+                '',
+            ))
+        except Exception:
+            return raw
+
     def add_urls(self, urls, quality_override=None, is_from_bot=False, prompt_time_range=False):
+        active_statuses = (
+            DownloadTask.Status.DOWNLOADING,
+            DownloadTask.Status.PENDING,
+            DownloadTask.Status.FETCHING_INFO,
+        )
         for url in urls:
             url = self._normalize_url(url)
 
@@ -1261,8 +1299,22 @@ class DownloadManager(QObject):
                 self._start_custom_extractor_scan(url, extractor, is_from_bot=is_from_bot)
                 continue
 
-            # Предотвращаем дублирование активных или ожидающих задач
-            if any(t.url == url and t.status in (DownloadTask.Status.DOWNLOADING, DownloadTask.Status.PENDING, DownloadTask.Status.FETCHING_INFO) for t in self.tasks):
+            # Предотвращаем дублирование активных или ожидающих задач (с учётом original_url и трекинг-параметров)
+            new_key = self._canonical_dedup_key(url)
+            is_dup = False
+            for t in self.tasks:
+                if t.status not in active_statuses:
+                    continue
+                if t.url == url or getattr(t, 'original_url', None) == url:
+                    is_dup = True
+                    break
+                if new_key and (
+                    self._canonical_dedup_key(t.url) == new_key
+                    or self._canonical_dedup_key(getattr(t, 'original_url', '') or '') == new_key
+                ):
+                    is_dup = True
+                    break
+            if is_dup:
                 logger.info(f"[DownloadManager] Пропуск дубликата ссылки: {url}")
                 continue
 
@@ -1860,7 +1912,7 @@ class DownloadManager(QObject):
 
         best_total_bytes = 0
         audio_total_bytes = 0
-        for task, info, heights in task_heights_map:
+        for _task, info, heights in task_heights_map:
             best_badge = f"{max(heights)}p" if heights else ""
             sz_best = estimate_task_filesize(info, best_badge, is_audio=False)
             if sz_best:
