@@ -122,3 +122,8 @@ docs/diagrams/
 # Local design notes & agent skill lock
 DESIGN.md
 skills-lock.json
+
+# Required for Windows builds and integration tests in clean checkouts
+!/Windows3.3.UMD.spec
+!/assets/ffmpeg/bin/ffmpeg.exe
+!/assets/ffmpeg/bin/ffprobe.exe
