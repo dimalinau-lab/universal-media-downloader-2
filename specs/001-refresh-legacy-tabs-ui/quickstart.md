@@ -4,7 +4,7 @@
 **Date**: 2026-11-27
 
 ## Prerequisites
-- Активированное окружение `.venv` (Python 3.12, `PyQt6`, `PyQt-Fluent-Widgets`, `pytest`).
+- Активированное окружение `.venv` (Python 3.12, `PyQt6`, `PyQt6-Fluent-Widgets`, `pytest`).
 - Рабочая директория: корень репозитория `d:\pton\PythonProject9`.
 
 ## 1. Automated Tests & Localization Parity (Headless)

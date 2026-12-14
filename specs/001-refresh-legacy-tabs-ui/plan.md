@@ -12,7 +12,7 @@
 
 **Language/Version**: Python 3.12 (`3.11+` compatible)
 
-**Primary Dependencies**: `PyQt6`, `PyQt-Fluent-Widgets` (`PushButton`, `ComboBox`, `SearchLineEdit`, `SingleDirectionScrollArea`, `TransparentToolButton`, `FluentIcon`, `BodyLabel`, `SubtitleLabel`, `CaptionLabel`), existing `FlowLayout`, `Translator`, `ThemeManager`
+**Primary Dependencies**: `PyQt6`, `PyQt6-Fluent-Widgets` (`PushButton`, `ComboBox`, `SearchLineEdit`, `SingleDirectionScrollArea`, `TransparentToolButton`, `FluentIcon`, `BodyLabel`, `SubtitleLabel`, `CaptionLabel`), existing `FlowLayout`, `Translator`, `ThemeManager`
 
 **Storage**: `QSettings` (состояние аккордеонов `settings_accordion/*` и текущие настройки без изменения существующих ключей); `data/history.json` через существующий `HistoryManager` без изменения схемы
 
