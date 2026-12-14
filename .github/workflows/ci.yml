@@ -33,8 +33,4 @@ jobs:
           QT_QPA_PLATFORM: offscreen
         run: |
           python -m compileall -q main.py app
-          if (Test-Path tests) {
-            pytest -v
-          } else {
-            Write-Host "No tests directory in repository; compileall + ruff verified."
-          }
+          python -m pytest -v tests

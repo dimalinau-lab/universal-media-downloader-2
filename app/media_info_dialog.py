@@ -35,7 +35,7 @@ class FFprobeWorker(QRunnable):
                 self.filepath
             ]
             flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            res = subprocess.run(cmd, capture_output=True, text=True, creationflags=flags, encoding='utf-8', errors='replace')
+            res = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=20, creationflags=flags, encoding='utf-8', errors='replace')
             if res.returncode == 0 and res.stdout.strip():
                 data = json.loads(res.stdout)
                 self.signals.data_ready.emit(data)

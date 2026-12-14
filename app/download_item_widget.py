@@ -9,7 +9,7 @@ from PyQt6.QtCore import QSize, Qt, pyqtSignal, QRect, QObject, QEvent
 from qfluentwidgets import (FluentIcon, StrongBodyLabel, CaptionLabel, BodyLabel,
                             PushButton, PrimaryPushButton, LineEdit,
                             RoundMenu, Action, Theme, isDarkTheme)
-from .download_task import DownloadTask
+from .download_task import DownloadTask, format_height_label
 from .stream_helper import StreamResolverHelper
 
 _ANSI_RE1 = re.compile(r'\x1b(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])|\x1b\[[0-9;]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)')
@@ -427,28 +427,7 @@ class DownloadItemWidget(QWidget):
         if hasattr(self.task, '_stop_event'):
             self.task._stop_event.clear()
 
-        is_live = False
-
-        if hasattr(self.task, 'info') and isinstance(self.task.info, dict):
-            live_status = self.task.info.get('live_status')
-            duration = self.task.info.get('duration')
-
-            if live_status in ('is_live', 'is_upcoming') or self.task.info.get('is_live') is True:
-                is_live = True
-            elif live_status in ('was_live', 'post_live'):
-                is_live = False
-            elif duration in (0, None):
-                is_live = True
-
-        if not is_live and 'twitch.tv' in self.task.url.lower() and '/videos/' not in self.task.url.lower() and '/clip/' not in self.task.url.lower():
-            if hasattr(self.task, 'info') and isinstance(self.task.info, dict) and not self.task.info.get('is_live'):
-                QMessageBox.warning(self, "Канал Оффлайн",
-                                    "Этот Twitch канал сейчас не в эфире. Скачивание невозможно.")
-                return
-            is_live = True
-        if is_live:
-            self.task.stream_mode_choice = 'from_now'
-
+        # The worker distinguishes channels, clips and archives using fresh metadata.
         self.start_or_retry_requested.emit()
 
     def show_more_menu(self):
@@ -586,6 +565,8 @@ class DownloadItemWidget(QWidget):
         self.size_label.setText(self.task.file_size_str)
 
         badge_text = getattr(self.task, 'quality_badge', '')
+        if not badge_text and (getattr(self.task, 'info', None) or {}).get('extractor_key') == 'DirectStream':
+            badge_text = self.translator.translate('best_quality')
         if badge_text:
             clean_badge = badge_text.replace(' ▾', '').strip()
             self.badge_quality.setText(f"{clean_badge} ▾")
@@ -692,18 +673,8 @@ class DownloadItemWidget(QWidget):
                 desc = label
                 if is_ultra:
                     desc = f"{h}p Ultra"
-                elif h >= 2160:
-                    desc = "2160p (4K)"
-                elif h >= 1440:
-                    desc = "1440p (2K)"
-                elif h >= 1080:
-                    desc = "1080p (Full HD)"
-                elif h >= 720:
-                    desc = "720p (HD)"
-                elif h >= 480:
-                    desc = "480p (SD)"
-                elif h >= 360:
-                    desc = "360p (SD)"
+                elif m_label:
+                    desc = format_height_label(h)
 
                 results.append({
                     'key': label,
@@ -756,8 +727,12 @@ class DownloadItemWidget(QWidget):
                 if new_val > old_val:
                     by_height[h] = f
 
-        # If by_height has <= 1 resolution, expand with standard resolutions so user is never trapped
-        if len(by_height) <= 1:
+        # A direct file has only one stream unless the provider supplied alternatives.
+        if info.get('extractor_key') == 'DirectStream' and len(by_height) <= 1:
+            measured = getattr(self.task, 'measured_height', None)
+            if measured:
+                by_height = {measured: {'filesize': curr_sz}}
+        elif len(by_height) <= 1:
             base_h = list(by_height.keys())[0] if by_height else 720
             base_sz = curr_sz
             if by_height and base_h in by_height:
@@ -786,19 +761,7 @@ class DownloadItemWidget(QWidget):
 
                 total_size = v_size + (audio_size if vf.get('acodec') == 'none' else 0)
 
-                label = f"{h}p"
-                if h >= 2160:
-                    label = "2160p (4K)"
-                elif h >= 1440:
-                    label = "1440p (2K)"
-                elif h >= 1080:
-                    label = "1080p (Full HD)"
-                elif h >= 720:
-                    label = "720p (HD)"
-                elif h >= 480:
-                    label = "480p (SD)"
-                elif h >= 360:
-                    label = "360p (SD)"
+                label = format_height_label(h)
 
                 results.append({
                     'key': f"{h}p",
@@ -816,6 +779,12 @@ class DownloadItemWidget(QWidget):
                     'size_bytes': 0,
                     'is_audio': False
                 })
+
+        if not results and info.get('extractor_key') == 'DirectStream':
+            results.append({
+                'key': 'best', 'badge': 'Best', 'label': self.translator.translate('best_quality'),
+                'size_bytes': curr_sz, 'is_audio': False,
+            })
 
         # Add MP3 option
         mp3_size = audio_size

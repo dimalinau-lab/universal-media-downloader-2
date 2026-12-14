@@ -1,6 +1,7 @@
 import os
 import json
 import logging
+from typing import ClassVar
 from PyQt6.QtCore import QObject, pyqtSignal
 
 try:
@@ -13,7 +14,7 @@ logger = logging.getLogger(__name__)
 
 class Translator(QObject):
     language_changed = pyqtSignal()
-    _cache = {}
+    _cache: ClassVar[dict] = {}
 
     def __init__(self, project_root=None, parent=None):
         super().__init__(parent)

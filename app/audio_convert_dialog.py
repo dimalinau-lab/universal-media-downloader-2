@@ -1,9 +1,9 @@
 import os
-import subprocess
+from .media_output import MediaWorker
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QMessageBox
 )
-from PyQt6.QtCore import Qt, QRunnable, QObject, pyqtSignal, QThreadPool
+from PyQt6.QtCore import Qt, QThreadPool
 from qfluentwidgets import (
     PrimaryPushButton, PushButton, ComboBox, Slider,
     SwitchButton, StrongBodyLabel, BodyLabel, CaptionLabel,
@@ -11,28 +11,8 @@ from qfluentwidgets import (
 )
 
 
-class AudioWorkerSignals(QObject):
-    finished = pyqtSignal(str)
-    error = pyqtSignal(str)
-
-
-class AudioConvertWorker(QRunnable):
-    def __init__(self, cmd: list[str], out_path: str):
-        super().__init__()
-        self.cmd = cmd
-        self.out_path = out_path
-        self.signals = AudioWorkerSignals()
-
-    def run(self):
-        try:
-            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            res = subprocess.run(self.cmd, capture_output=True, text=True, creationflags=flags, encoding='utf-8', errors='replace')
-            if res.returncode == 0 or (os.path.exists(self.out_path) and os.path.getsize(self.out_path) > 1024):
-                self.signals.finished.emit(self.out_path)
-            else:
-                self.signals.error.emit(res.stderr or "FFmpeg audio conversion error")
-        except Exception as e:
-            self.signals.error.emit(str(e))
+class AudioConvertWorker(MediaWorker):
+    """Audio extraction and conversion."""
 
 
 class AudioConvertDialog(QDialog):
@@ -101,11 +81,11 @@ class AudioConvertDialog(QDialog):
         self.combo_bitrate = ComboBox()
         self.combo_bitrate.setFixedWidth(200)
         self.combo_bitrate.setFixedHeight(32)
-        self.combo_bitrate.addItem("320 kbps (High Quality)", userData="320k")
-        self.combo_bitrate.addItem("256 kbps (Very Good)", userData="256k")
-        self.combo_bitrate.addItem("192 kbps (Standard)", userData="192k")
-        self.combo_bitrate.addItem("128 kbps (Compact)", userData="128k")
-        self.combo_bitrate.addItem("96 kbps (Speech/Podcast)", userData="96k")
+        self.combo_bitrate.addItem(self.translator.translate("settings_rate_high"), userData="320k")
+        self.combo_bitrate.addItem(self.translator.translate("settings_rate_256"), userData="256k")
+        self.combo_bitrate.addItem(self.translator.translate("settings_rate_normal"), userData="192k")
+        self.combo_bitrate.addItem(self.translator.translate("settings_rate_small"), userData="128k")
+        self.combo_bitrate.addItem(self.translator.translate("settings_rate_96"), userData="96k")
 
         bitrate_layout.addWidget(self.lbl_bitrate)
         bitrate_layout.addStretch()
@@ -193,6 +173,9 @@ class AudioConvertDialog(QDialog):
         dir_path = os.path.dirname(self.filepath)
         self.out_path = os.path.join(dir_path, f"{out_name}.{ext}")
 
+        if os.path.exists(self.out_path) and os.path.samefile(self.filepath, self.out_path):
+            self.out_path = os.path.join(dir_path, f"{out_name}_converted.{ext}")
+
         # Построение аудиофильтров (-af)
         filters = []
         if vol_val != 100:
@@ -204,8 +187,7 @@ class AudioConvertDialog(QDialog):
         cmd = [
             self.ffmpeg_path, '-y',
             '-fflags', '+genpts+discardcorrupt',
-            '-err_detect', 'ignore_err',
-            '-max_error_rate', '1.0',
+            '-xerror',
             '-i', self.filepath,
             '-vn'
         ]
@@ -243,8 +225,9 @@ class AudioConvertDialog(QDialog):
             self,
             self.translator.translate('success', "Успешно"),
             f"{self.translator.translate('audio_extracted_success', 'Аудиодорожка успешно извлечена!')}\n\n"
-            f"Файл: {os.path.basename(out_path)}\n"
-            f"Размер: {size_mb:.2f} МБ"
+            + self.translator.translate("audio_output_details").format(
+                filename=os.path.basename(out_path), size=size_mb
+            )
         )
         self.accept()
 

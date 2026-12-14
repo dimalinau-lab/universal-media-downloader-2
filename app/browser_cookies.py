@@ -287,6 +287,7 @@ def extract_cookies_live(browser_key: str, domain_filter: str = "") -> List[Dict
                     query += " WHERE host_key LIKE ?"
                     params.append(f"%{domain_filter}%")
                 cur.execute(query, params)
+                v20_skipped = 0
                 for row in cur.fetchall():
                     val = row[2]
                     decrypted_val = ""
@@ -298,6 +299,7 @@ def extract_cookies_live(browser_key: str, domain_filter: str = "") -> List[Dict
                                 pass
                         elif val.startswith(b"v20"):
                             # Chrome 127+ App-Bound encryption
+                            v20_skipped += 1
                             continue
                         else:
                             try:
@@ -316,6 +318,12 @@ def extract_cookies_live(browser_key: str, domain_filter: str = "") -> List[Dict
                             "expires": unix_ts,
                             "secure": bool(row[5])
                         })
+                if v20_skipped > 0 and not cookies:
+                    logger.warning(
+                        f"[BrowserCookies] Обнаружено {v20_skipped} cookies с App-Bound шифрованием (v20) в {browser_key}. "
+                        "Браузеры на Chromium 127+ блокируют расшифровку сторонним ПО. "
+                        "Экспортируйте cookies.txt вручную или выберите Firefox."
+                    )
             conn.close()
         except Exception:
             return []

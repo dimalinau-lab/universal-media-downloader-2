@@ -138,7 +138,7 @@ def setup_logging():
 
 def excepthook(exc_type, exc_value, exc_tb):
     tb_text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
-    logging.critical(f"Unhandled exception:\n{tb_text}")
+    logging.getLogger(__name__).critical(f"Unhandled exception:\n{tb_text}")
     sys.__excepthook__(exc_type, exc_value, exc_tb)
 
 
@@ -195,6 +195,7 @@ def main():
         ThemeManager.ensure_base_theme(settings)
         from app.main_window import MainWindow
         window = MainWindow(translator, settings, apply_icons=False)
+        app.aboutToQuit.connect(window.flush_on_exit)
 
         theme_manager = ThemeManager(window.settings, window)
         theme_manager.apply_theme()

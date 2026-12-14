@@ -143,6 +143,16 @@ class StreamResolverHelper:
 
         err_lower = str(error).lower()
 
+        for markers, key, fallback in (
+            (('http error 400', '400 client error', '400 bad request', 'conflicting range'),
+             'error_bad_media_request', 'Сервер отклонил запрос видео. Проверьте ссылку.'),
+            (('ip address is blocked',), 'error_ip_denied', 'Сервис ограничил доступ с текущего IP-адреса.'),
+            (('empty media response',), 'error_empty_media', 'Сервис не вернул данные видео.'),
+            (('no video could be found in this tweet',), 'error_post_without_video', 'Видео в публикации не найдено.'),
+        ):
+            if any(marker in err_lower for marker in markers):
+                return translator.translate(key, fallback) if translator else fallback
+
         # 1. Блокировка провайдером (ТСПУ / DPI / RST / SSLError / 10054 / Connection was reset)
         if any(kw in err_lower for kw in (
             'connection was reset', 'connectionreseterror', '10054', 'recv failure',
@@ -175,7 +185,7 @@ class StreamResolverHelper:
             return 'Видео не найдено или удалено (HTTP 404)'
 
         # 4. Требуется подтверждение возраста или логин
-        if any(kw in err_lower for kw in ('sign in to confirm your age', 'login required', 'confirm your age', 'private video')):
+        if any(kw in err_lower for kw in ('sign in to confirm', 'login required', 'only available for registered users', 'confirm your age', 'private video')):
             if translator:
                 return translator.translate(
                     'error_auth_required',

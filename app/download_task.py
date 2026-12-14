@@ -1,9 +1,16 @@
 import os
 import re
 import threading
+from .media_output import url_height
 from enum import Enum
 from PyQt6.QtCore import QObject, pyqtSignal
 from PyQt6.QtGui import QPixmap, QImage
+
+
+def format_height_label(height: int) -> str:
+    names = {2160: "4K", 1440: "2K", 1080: "Full HD", 720: "HD", 480: "SD", 360: "SD"}
+    suffix = f" ({names[height]})" if height in names else ""
+    return f"{height}p{suffix}"
 
 
 def extract_task_heights(info: dict | None, available_streams: dict | None = None) -> list[int]:
@@ -127,6 +134,7 @@ class DownloadTask(QObject):
         self.thumbnail_loading = False
         self.file_size_str = ""
         self.quality_badge = ""
+        self.measured_height = None
         self.custom_quality = None
         self.custom_title = None
         self.series_name = ""
@@ -138,6 +146,10 @@ class DownloadTask(QObject):
         self.available_streams = {}
         self.downloaded_files = {}
         self.is_removed = False
+        self.is_from_bot = False
+        self.audio_only = False
+        self.is_stream_mode = False
+        self.recording_failed = False
 
     def set_time_range(self, start_sec: float, end_sec: float, label: str = ""):
         self.time_range = (start_sec, end_sec)
@@ -224,10 +236,9 @@ class DownloadTask(QObject):
         elif info.get('acodec') and (not info.get('vcodec') or info.get('vcodec') == 'none'):
             badge = "AUDIO"
         else:
-            # Попробуем извлечь разрешение из URL (например, /1080/ или _720p. или [1080p])
-            url_match = re.search(r'[/_\[](\d{3,4})p?[\._/\]]', self.url)
-            if url_match:
-                badge = f"{url_match.group(1)}p"
+            height = url_height(self.url)
+            if height:
+                badge = f"{height}p"
 
         self.quality_badge = badge
 
@@ -326,12 +337,11 @@ class DownloadTask(QObject):
         self.update_progress(100, "")
 
     def request_stop(self, *_args, **kwargs):
-        self.is_removed = kwargs.get('is_removed', False)
+        self.is_removed = getattr(self, 'is_removed', False) or kwargs.get('is_removed', False)
         self._stop_event.set()
 
         if not self.is_removed and self.status == self.Status.DOWNLOADING:
             self.set_status(self.Status.PROCESSING)
-            self.update_progress(95, "Остановлена запись. Беру файлы и начинаю склейку...")
 
     def is_stop_requested(self):
         return self._stop_event.is_set()

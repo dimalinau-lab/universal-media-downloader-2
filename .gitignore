@@ -50,6 +50,7 @@ dist/
 *.exe
 *.spec
 *.iss
+!/installer.iss
 build_config.json
 build_installer.bat
 build_*.bat
@@ -116,7 +117,6 @@ browser_profile/get_site_code.py
 
 # Tests & diagrams
 test/
-tests/
 docs/diagrams/
 
 # Local design notes & agent skill lock

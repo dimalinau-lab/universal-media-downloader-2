@@ -34,7 +34,7 @@ class EmptyStateCard(QFrame):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(28, 28, 28, 28)
         outer.setSpacing(10)
-        outer.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        outer.setAlignment(Qt.AlignmentFlag.AlignVCenter)
 
         self.icon_widget = IconWidget(icon, self)
         self.icon_widget.setFixedSize(36, 36)
@@ -57,6 +57,16 @@ class EmptyStateCard(QFrame):
         self.action_button.setVisible(bool(action_text))
         self.action_button.clicked.connect(self._on_action_clicked)
         outer.addWidget(self.action_button, 0, Qt.AlignmentFlag.AlignCenter)
+
+    def _fit_text(self):
+        # The centered card can be narrower than Qt's preferred wrap width.
+        width = max(1, self.layout().contentsRect().width())
+        for label in (self.title_label, self.subtitle_label):
+            label.setMinimumHeight(max(0, label.heightForWidth(width)))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_text()
 
     def _on_action_clicked(self):
         self.action_triggered.emit()
@@ -81,6 +91,8 @@ class EmptyStateCard(QFrame):
             self._action_callback = action_callback
         self.action_button.setText(action_text or "")
         self.action_button.setVisible(bool(action_text))
+        if self.isVisible():
+            self._fit_text()
 
 
 class _ClickableHeader(QFrame):

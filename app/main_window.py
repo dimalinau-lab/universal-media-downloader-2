@@ -28,6 +28,7 @@ from .theme_manager import ThemeManager
 from .flow_layout import FlowLayout
 from .telegram_bot import TelegramBotManager
 from .ui_components import EmptyStateCard
+from .path_manager import get_bundle_dir
 from .__version__ import __version__ as APP_VERSION
 logger = logging.getLogger(__name__)
 
@@ -230,8 +231,21 @@ class MainWindow(QMainWindow):
         self._last_clipboard_url = ""
         self.clipboard.dataChanged.connect(self._on_clipboard_changed)
 
+        QTimer.singleShot(250, self._restore_saved_queue)
         QTimer.singleShot(500, self._check_first_launch)
         QTimer.singleShot(1000, self._startup_checks)
+
+    def _restore_saved_queue(self):
+        if os.environ.get('QT_QPA_PLATFORM') == 'offscreen' or getattr(self, '_is_quitting', False):
+            return
+        if hasattr(self.download_manager, 'restore_queue'):
+            restored = self.download_manager.restore_queue()
+            if restored > 0:
+                msg = self.translator.translate(
+                    'queue_restored_info',
+                    'Восстановлено задач из прошлой сессии: {count}'
+                ).format(count=restored)
+                self._update_status_display(msg)
 
     @property
     def update_checker(self):
@@ -285,7 +299,7 @@ class MainWindow(QMainWindow):
 
         try:
             flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            subprocess.run([ffmpeg_executable, '-version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, creationflags=flags)
+            subprocess.run([ffmpeg_executable, '-version'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=10, creationflags=flags)
             self.settings.setValue('verified_ffmpeg_path', ffmpeg_executable)
             return ffmpeg_executable
         except Exception as e:
@@ -830,9 +844,11 @@ class MainWindow(QMainWindow):
 
         self.download_manager.task_added.connect(self.add_download_item_widget)
         self.download_manager.download_started.connect(self.on_download_started)
+        self.download_manager.queue_stopped.connect(self.on_queue_stopped)
         self.download_manager.all_downloads_finished.connect(self.on_all_downloads_finished)
         self.download_manager.status_updated.connect(self._update_status_display)
         self.download_manager.summary_updated.connect(self.on_summary_update)
+        self.translator.language_changed.connect(self.download_manager._update_summary)
         self.download_manager.active_threads_changed.connect(self.on_threads_update)
 
         # Горячие клавиши
@@ -1379,10 +1395,14 @@ class MainWindow(QMainWindow):
         self.stop_button.setEnabled(True)
         self.clear_button.setEnabled(False)
 
-    def on_all_downloads_finished(self):
+    def on_queue_stopped(self):
         self.download_button.setEnabled(True)
         self.stop_button.setEnabled(False)
         self.clear_button.setEnabled(True)
+        self.status_label.setText(self.translator.translate('queue_stopped'))
+
+    def on_all_downloads_finished(self):
+        self.on_queue_stopped()
         self.status_label.setText(self.translator.translate('downloads_completed'))
 
         action = self.settings.value('on_completion_action', 'none')
@@ -1393,9 +1413,9 @@ class MainWindow(QMainWindow):
             res = dlg.exec()
             if res == QDialog.DialogCode.Accepted and not dlg.cancelled:
                 if action == 'shutdown':
-                    subprocess.run(["shutdown", "/s", "/t", "0"])
+                    subprocess.run(["shutdown", "/s", "/t", "0"], check=False, timeout=10)
                 elif action == 'sleep':
-                    subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                    subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=False, timeout=10)
 
     def _update_status_display(self, msg):
         display_text = msg
@@ -1767,7 +1787,7 @@ class MainWindow(QMainWindow):
         items = [u for u in self._get_recent() if u != url]
         items.insert(0, url)
         items = items[:5]
-        self.settings.setValue('recent_urls', '|'.join(items))
+        self.settings.setValue('recent_urls', json.dumps(items, ensure_ascii=False))
         self.settings.sync()
 
     def _rebuild_recent_buttons(self):
@@ -1997,17 +2017,25 @@ class MainWindow(QMainWindow):
         if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
             self.toggle_window()
 
-    def quit_app(self):
+    def flush_on_exit(self):
+        if getattr(self, '_exit_flushed', False):
+            return
+        self._exit_flushed = True
+        self._is_quitting = True
         if hasattr(self, 'bot_manager') and self.bot_manager:
             self.bot_manager.stop_bot()
         self.download_manager.stop_all()
+        if hasattr(self.download_manager, 'save_queue'):
+            self.download_manager.save_queue()
         if getattr(self, '_history_manager', None) is not None:
             self._history_manager.flush()
         elif getattr(self, '_history_page', None) and hasattr(self._history_page, 'history_manager'):
             self._history_page.history_manager.flush()
-        # Ожидаем завершения потоков не более 2 секунд во избежание зависания процесса
         self.thread_pool.waitForDone(2000)
         self.settings.sync()
+
+    def quit_app(self):
+        self.flush_on_exit()
         QApplication.quit()
 
     def _on_task_status_changed(self, task, status):
@@ -2015,6 +2043,8 @@ class MainWindow(QMainWindow):
 
         # 1. Данные получены -> Проверяем необходимость автозапуска
         if status == DownloadTask.Status.PENDING:
+            if self.download_manager.is_retry_pending(task):
+                return
             if getattr(task, 'prompt_time_range', False) and not getattr(task, 'is_from_bot', False):
                 task.prompt_time_range = False
                 from .download_item_widget import TimeRangeDialog
@@ -2038,6 +2068,8 @@ class MainWindow(QMainWindow):
 
                 self.bot_manager.send_message(f"Данные получены. Начинаю скачивание:\n{task.title}")
                 self.download_manager.start_or_retry_task(task)
+            elif getattr(task, '_skip_auto_start_once', False):
+                task._skip_auto_start_once = False
             elif self.settings.value('auto_start_downloads', False, type=bool):
                 self.download_manager.start_or_retry_task(task)
 
@@ -2045,7 +2077,9 @@ class MainWindow(QMainWindow):
         elif status == DownloadTask.Status.DOWNLOADING:
             if getattr(task, 'is_from_bot', False) and hasattr(self, 'bot_manager'):
                 self.bot_manager.on_task_download_started(task)
-                task.progress_updated.connect(lambda p, txt, t=task: self.bot_manager.on_task_progress(t, p, txt) if getattr(t, 'is_from_bot', False) else None)
+                if not getattr(task, '_bot_progress_connected', False):
+                    task._bot_progress_connected = True
+                    task.progress_updated.connect(lambda p, txt, t=task: self.bot_manager.on_task_progress(t, p, txt) if getattr(t, 'is_from_bot', False) else None)
 
         # 3. Произошла ошибка -> Пишем в Телеграм
         elif status == DownloadTask.Status.ERROR:
@@ -2074,6 +2108,8 @@ class MainWindow(QMainWindow):
         elif status == DownloadTask.Status.STOPPED:
             self._save_to_history(task)
 
+        if hasattr(self.download_manager, '_schedule_queue_save'):
+            self.download_manager._schedule_queue_save()
         self._filter_debounce_timer.start()
 
     def on_filter_changed(self, button_id):
@@ -2087,7 +2123,7 @@ class MainWindow(QMainWindow):
         self.platform_filter_combo.blockSignals(True)
         self.platform_filter_combo.clear()
 
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        base_dir = get_bundle_dir()
         logos_dir = os.path.join(base_dir, 'assets', 'logos')
 
         def get_logo_icon(name):

@@ -1,10 +1,13 @@
-import sys
 import os
 import shutil
+import tempfile
 import logging
 import subprocess
 import time
 import hashlib
+from .media_output import run_ffmpeg, url_height, video_height
+
+
 class _LazyYtDlp:
     _module = None
 
@@ -88,7 +91,8 @@ def clean_ansi(text: str) -> str:
     if not text:
         return ""
     # Удаление управляющих кодов ESC [...m, ESC ]...BEL, а также непечатаемых символов
-    s = re.sub(r'(?:\x1b|[\uFFFD\x00-\x1F]|\x1b?\[)[0-9;]*[a-zA-Z]|\x1b\].*?(?:\x07|\x1b\\)|[\x00-\x1f\x7f\ufffd]', '', str(text))
+    s = re.sub(r'\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])', '', str(text))
+    s = re.sub(r'[\x00-\x1f\x7f\ufffd]', ' ', s)
     # Удаление артефактов шрифта при выводе ESC кодов: '[]', '[0;32m', '[[0m'
     s = re.sub(r'\[\]\[[0-9;]*m|\[\]|\[+[\d;]+m', '', s)
     return re.sub(r'\s+', ' ', s).strip()
@@ -339,15 +343,18 @@ class InfoWorker(QRunnable):
                     cl = h_resp.headers.get('Content-Length')
                     filesize = int(cl) if cl and cl.isdigit() else 0
                     if h_resp.status_code in (200, 206) and filesize > 1024:
-                        m_h = re.search(r'[/_](\d{3,4})p?[\._/]', self.url)
-                        target_h = int(m_h.group(1)) if m_h else 360
-                        title = f"Kodik Video ({target_h}p)" if any(d in self.url for d in ('solodcdn', 'kodik')) else os.path.splitext(os.path.basename(u_clean))[0]
+                        target_h = url_height(self.url)
+                        title = os.path.splitext(os.path.basename(u_clean))[0]
+                        if any(d in self.url for d in ('solodcdn', 'kodik')):
+                            match = re.search(r'/(\d{3,4})\.mp4$', u_clean)
+                            if match:
+                                target_h = int(match[1])
+                                title = f"Kodik Video ({target_h}p)"
                         formats = [{
-                            'format_id': f"{target_h}p",
+                            'format_id': f"{target_h}p" if target_h else "direct",
                             'url': self.url,
                             'ext': 'mp4',
                             'height': target_h,
-                            'width': int(target_h * 16 / 9),
                             'filesize': filesize,
                             'filesize_approx': filesize,
                             'vcodec': 'h264',
@@ -689,6 +696,9 @@ class DownloadWorker(QRunnable):
 
             logger.debug(f"[VOD] Поток скачан: {fn}. Ждем склейку...")
 
+    def _remember_output(self, filename):
+        self._last_downloaded_filename = filename
+
     def simple_pp_hook(self, d):
         status = d.get('status')
         pp = d.get('postprocessor')
@@ -735,9 +745,9 @@ class DownloadWorker(QRunnable):
                     mb = size / (1024 * 1024)
                     size_str = f"{mb:.1f} MB" if mb < 1024 else f"{mb / 1024:.2f} GB"
 
-                    self.task.update_progress(0, f"Запись эфира: {size_str} | {speed_str}")
+                    self.task.update_progress(0, f"{self.translator.translate('status_recording')} {size_str} | {speed_str}")
                 else:
-                    self.task.update_progress(0, "Подключение к потоку...")
+                    self.task.update_progress(0, self.translator.translate("live_connecting"))
             except Exception:
                 pass
             time.sleep(1)
@@ -748,6 +758,7 @@ class DownloadWorker(QRunnable):
     def run(self):
         logger.info(f"--- СТАРТ ЗАДАЧИ: {self.task.url} ---")
         try:
+            self.task.recording_failed = False
             save_path = self.settings.value('save_path', '')
             if not save_path or not os.path.isdir(save_path):
                 save_path = self._default_save_path()
@@ -762,7 +773,8 @@ class DownloadWorker(QRunnable):
                 self.task.url = orig_url
 
             u_lower = self.task.url.lower()
-            is_twitch = ('twitch.tv' in u_lower) or ('ttvnw.net' in u_lower)
+            host = urlparse(u_lower).hostname or ''
+            is_twitch = host == 'twitch.tv' or host.endswith('.twitch.tv')
             is_twitch_vod_or_clip = (
                 '/videos/' in u_lower or
                 '/clip/' in u_lower or
@@ -770,9 +782,15 @@ class DownloadWorker(QRunnable):
             )
 
             # Прямая трансляция канала Twitch (НЕ архивные записи /videos/ и НЕ клипы)
+            info = getattr(self.task, 'info', None) or {}
+            live = info.get('is_live') is True or info.get('live_status') == 'is_live'
+            stream_url = info.get('url') or self.task.url
+            is_hls = urlparse(stream_url).path.lower().endswith('.m3u8') or str(info.get('protocol', '')).startswith('m3u8')
             if is_twitch and not is_twitch_vod_or_clip:
                 logger.info("[TWITCH] Режим: ЗАПИСЬ ПРЯМОГО СТРИМА TWITCH")
                 self._run_twitch_stream(save_path)
+            elif live and is_hls and urlparse(stream_url).scheme in ('http', 'https') and not self.task.audio_only:
+                self._record_live(save_path, stream_url, self.task.title)
             else:
                 logger.info("[VOD] Режим: ОБЫЧНОЕ ВИДЕО (VOD / ЗАПИСЬ / КЛИП)")
                 self._run_standard_vod(save_path)
@@ -781,11 +799,11 @@ class DownloadWorker(QRunnable):
             logger.info("Загрузка отменена юзером/скриптом.")
             self.task.set_status(self.task.Status.STOPPED)
         except Exception as e:
-            logger.error(f"Критическая ошибка в потоке загрузки: {e}", exc_info=True)
+            logger.exception(f"Критическая ошибка в потоке загрузки: {e}")
             clean_err_msg = clean_ansi(str(e))
             clean_err_msg = re.sub(r'^(?:ERROR:\s*)+', '', clean_err_msg, flags=re.IGNORECASE).strip()
             try:
-                self.signals.error.emit(f"Ошибка загрузчика: {clean_err_msg}")
+                self.signals.error.emit(self.translator.translate("download_failed_detail").format(detail=clean_err_msg))
             except RuntimeError:
                 pass
         finally:
@@ -942,6 +960,43 @@ class DownloadWorker(QRunnable):
 
         return fmt, merge_fmt, pps
 
+    def _apply_video_height(self, path):
+        height = video_height(path, self.ffmpeg_path)
+        if not height:
+            return path
+        badge = f"{height}p"
+        self.task.measured_height = height
+        self.task.quality_badge = badge
+        template = self.settings.value('filename_template', '') or '{title} [{quality}]'
+        stem, ext = os.path.splitext(path)
+        expected = getattr(self, '_output_template', '').removesuffix('.%(ext)s')
+        # Only rename the exact output owned by this task, never a guessed match.
+        if stem != expected or '{quality}' not in os.path.basename(template):
+            return path
+        corrected = StreamResolverHelper.resolve_output_template(
+            save_path=os.path.dirname(path), template=os.path.basename(template),
+            task=self.task, quality_tag=badge, range_suffix=self._range_suffix,
+            is_ytdlp=False, create_dirs=False,
+        ) + ext
+        if corrected != path and not os.path.exists(corrected):
+            try:
+                os.rename(path, corrected)
+                return corrected
+            except OSError as exc:
+                logger.warning("Cannot update quality in filename: %s", exc)
+        return path
+
+    def _extract_mp3(self, path):
+        self.task.update_progress(96, self.translator.translate('converting_progress'))
+        output = os.path.splitext(path)[0] + '.mp3'
+        run_ffmpeg([self.ffmpeg_path, '-y', '-i', path, '-vn', '-acodec',
+                    'libmp3lame', '-b:a', '320k', output], output)
+        try:
+            os.remove(path)
+        except OSError as exc:
+            logger.warning("Cannot remove source after conversion: %s", exc)
+        return output
+
     def _run_standard_vod(self, save_path):
         self.task.is_stream_mode = False
         logger.debug(f"[VOD] Папка сохранения: {save_path}")
@@ -957,12 +1012,6 @@ class DownloadWorker(QRunnable):
             logger.warning(f"Не удалось проверить свободное место на диске: {e}")
 
         fmt, merge_fmt, extra_pps = self._resolve_format_and_pps()
-
-        custom_t = getattr(self.task, 'custom_title', None)
-        task_t = getattr(self.task, 'title', None)
-        base_title = (custom_t.strip() if custom_t else "") or (task_t.strip() if task_t and task_t not in ("...", "") else "")
-        safe_title = re.sub(r'[\\/*?:"<>|]', "", base_title).strip() if base_title else ""
-        safe_title = safe_title[:150]
 
         # Определение тега качества для уникальности имени файла
         raw_badge = (getattr(self.task, 'quality_badge', '') or getattr(self.task, 'custom_quality', '') or "").replace(' ▾', '').strip()
@@ -986,9 +1035,9 @@ class DownloadWorker(QRunnable):
                 q_tag = f"{h_m.group(1)}p"
 
         if not q_tag:
-            u_m = re.search(r'[/_\[\(](\d{3,4})p?[\._/\]\)]', self.task.url)
-            if u_m:
-                q_tag = f"{u_m.group(1)}p"
+            height = url_height(self.task.url)
+            if height:
+                q_tag = f"{height}p"
 
         time_range = getattr(self.task, 'time_range', None)
         range_suffix = ""
@@ -997,12 +1046,6 @@ class DownloadWorker(QRunnable):
             s_str = f"{int(s_sec//3600):02d}-{int((s_sec%3600)//60):02d}-{int(s_sec%60):02d}" if s_sec >= 3600 else f"{int(s_sec//60):02d}-{int(s_sec%60):02d}"
             e_str = f"{int(e_sec//3600):02d}-{int((e_sec%3600)//60):02d}-{int(e_sec%60):02d}" if e_sec >= 3600 else f"{int(e_sec//60):02d}-{int(e_sec%60):02d}"
             range_suffix = f"_[{s_str}_{e_str}]"
-
-        q_suffix = ""
-        if q_tag:
-            if safe_title:
-                safe_title = re.sub(r'\s*\[\s*(?:\d{3,4}p|MP3|AUDIO|4K|2K)\s*\]\s*$', '', safe_title, flags=re.IGNORECASE).strip()
-            q_suffix = f" [{q_tag}]"
 
         filename_tpl = str(self.settings.value('filename_template', '{title} [{quality}]') or '{title} [{quality}]')
         out_template = StreamResolverHelper.resolve_output_template(
@@ -1014,6 +1057,8 @@ class DownloadWorker(QRunnable):
             is_ytdlp=True,
             create_dirs=True,
         )
+        self._output_template = out_template
+        self._range_suffix = range_suffix
         out_dir = os.path.dirname(out_template) or save_path
 
         referer_url = getattr(self.task, 'referer', None)
@@ -1025,6 +1070,7 @@ class DownloadWorker(QRunnable):
 
         ydl_opts = {
             'outtmpl': out_template,
+            'post_hooks': [self._remember_output],
             'format': fmt,
             'overwrites': True,
             'ffmpeg_location': self.ffmpeg_path,
@@ -1040,8 +1086,9 @@ class DownloadWorker(QRunnable):
             'remote_components': {'ejs:github': True},
 
             # --- ЗАЩИТА ОТ РАЗРЫВА СОЕДИНЕНИЯ С СЕРВЕРОМ ---
-            'retries': 30,  # Количество попыток переподключения
-            'fragment_retries': 30,  # Количество попыток для отдельных фрагментов
+            'retries': 0,  # DownloadManager owns restarts and delays.
+            'fragment_retries': min(2, max(0, self.settings.value('auto_retry_count', 2, type=int))),
+            'skip_unavailable_fragments': False,
             'file_access_retries': 10,  # Попытки доступа к файлу
             'continuedl': True,  # Обязательно докачивать файл при обрыве
             # -----------------------------------------------
@@ -1080,7 +1127,7 @@ class DownloadWorker(QRunnable):
         ydl_opts['buffersize'] = 1024 * 1024  # 1 MB сетевой буфер
         ydl_opts['http_chunk_size'] = 10 * 1024 * 1024  # 10 MB чанки для потоков
         ydl_opts['socket_timeout'] = 30
-        ydl_opts['extractor_retries'] = 5
+        ydl_opts['extractor_retries'] = 1
 
         # Многопоточный FFmpeg для быстрой склейки
         ydl_opts['postprocessor_args'] = {
@@ -1110,7 +1157,7 @@ class DownloadWorker(QRunnable):
                             logger.warning(f"Ошибка загрузки куки: {e}")
 
         split_chapters = self.settings.value('split_chapters', False, type=bool) and not time_range
-        embed_chapters = self.settings.value('embed_chapters', True, type=bool) and not split_chapters
+        embed_chapters = self.settings.value('embed_chapters', True, type=bool)
 
         if split_chapters:
             chapter_tpl = os.path.join(out_dir, '%(title).120B', '%(section_number)02d - %(section_title).120B.%(ext)s')
@@ -1124,18 +1171,17 @@ class DownloadWorker(QRunnable):
             os.makedirs(data_dir, exist_ok=True)
             ydl_opts['download_archive'] = os.path.join(data_dir, 'archive.txt')
 
-        if embed_chapters:
-            has_ffmeta = any(p.get('key') == 'FFmpegMetadata' for p in ydl_opts['postprocessors'])
-            if not has_ffmeta:
-                ydl_opts['postprocessors'].append({
-                    'key': 'FFmpegMetadata',
-                    'add_chapters': True,
-                    'add_metadata': bool(self.settings.value('embed_metadata', True, type=bool)),
-                })
-            else:
-                for p in ydl_opts['postprocessors']:
-                    if p.get('key') == 'FFmpegMetadata':
-                        p['add_chapters'] = True
+        # Metadata markers and extra chapter files are independent options.
+        # yt-dlp enables chapter markers by default when adding metadata.
+        metadata = next((pp for pp in ydl_opts['postprocessors'] if pp['key'] == 'FFmpegMetadata'), None)
+        if metadata is not None:
+            metadata['add_chapters'] = embed_chapters
+        elif embed_chapters:
+            ydl_opts['postprocessors'].append({
+                'key': 'FFmpegMetadata',
+                'add_chapters': True,
+                'add_metadata': self.settings.value('embed_metadata', True, type=bool),
+            })
 
         if split_chapters:
             ydl_opts['postprocessors'].append({
@@ -1240,7 +1286,13 @@ class DownloadWorker(QRunnable):
                     raise yt_dlp.utils.DownloadError(err_msg)
 
         try:
-            _execute_download(ydl_opts)
+            try:
+                _execute_download(ydl_opts)
+            except yt_dlp.utils.DownloadError as exc:
+                if 'requested format is not available' not in str(exc).lower():
+                    raise
+                ydl_opts['format'] = 'bestvideo+bestaudio/best'
+                _execute_download(ydl_opts)
         except yt_dlp.utils.DownloadCancelled:
             raise
         except Exception as e:
@@ -1254,15 +1306,6 @@ class DownloadWorker(QRunnable):
                     logger.warning(f"Прямой поток Kodik/MP4 вызвал сброс соединения ({e}). Запуск прямого HTTP потока...")
                     self._download_direct_stream(save_path, out_template, referer_url)
                     return
-            if 'requested format is not available' in err_str:
-                logger.warning(f"Запрошенный формат недоступен ({e}). Пробуем универсальный fallback (bestvideo+bestaudio/best)...")
-                ydl_opts['format'] = 'bestvideo+bestaudio/best'
-                try:
-                    _execute_download(ydl_opts)
-                    return
-                except Exception as fmt_fallback_err:
-                    e = fmt_fallback_err
-                    err_str = str(e).lower()
             if 'download_ranges' in ydl_opts:
                 logger.warning(f"Прямое скачивание отрезка не удалось ({e}). Скачиваем видео целиком и обрежем локально...")
                 ydl_opts.pop('download_ranges', None)
@@ -1358,46 +1401,9 @@ class DownloadWorker(QRunnable):
             else:
                 raise
 
-        time.sleep(1.5)
-
-        final_file = None
-        valid_exts = ('.mp4', '.mkv', '.webm', '.avi', '.mov', '.m4a', '.mp3')
-
-        # 1. Приоритет: точный файл, перехваченный через хуки yt-dlp
-        if getattr(self, '_last_downloaded_filename', None):
-            candidate = self._last_downloaded_filename
-            if os.path.exists(candidate) and candidate.endswith(valid_exts) and not candidate.endswith('.part') and os.path.getsize(candidate) > 1024:
-                final_file = candidate
-            else:
-                base_cand, _ = os.path.splitext(candidate)
-                base_cand = re.sub(r'\.[a-z]{2}(?:-[A-Za-z]+)?$', '', base_cand)
-                for ext in valid_exts:
-                    if os.path.exists(base_cand + ext) and os.path.getsize(base_cand + ext) > 1024:
-                        final_file = base_cand + ext
-                        break
-
-        # 2. Поиск по целевому названию в папке сохранения
-        search_dir = out_dir if os.path.isdir(out_dir) else save_path
-        target_name = f"{safe_title}{q_suffix}" if safe_title else ""
-        if not final_file and target_name:
-            candidates = [os.path.join(search_dir, f) for f in os.listdir(search_dir)
-                          if f.startswith(target_name) and f.endswith(valid_exts) and not f.endswith('.part')]
-            if candidates:
-                final_file = max(candidates, key=os.path.getmtime)
-            elif safe_title:
-                candidates = [os.path.join(search_dir, f) for f in os.listdir(search_dir)
-                              if f.startswith(safe_title) and f.endswith(valid_exts) and not f.endswith('.part')]
-                if candidates:
-                    final_file = max(candidates, key=os.path.getmtime)
-
-        # 3. Запасной план: поиск самого свежего подходящего файла
-        if not final_file:
-            list_of_files = [os.path.join(search_dir, f) for f in os.listdir(search_dir)
-                             if f.endswith(valid_exts) and not f.endswith('.part')]
-            if list_of_files:
-                latest_file = max(list_of_files, key=os.path.getmtime)
-                if os.path.getmtime(latest_file) >= (self._start_time - 10):
-                    final_file = latest_file
+        # Only accept the path reported by this worker. A neighbouring file may
+        # belong to another download even if its name and timestamp match.
+        final_file = None if ytdl_logger.skipped_archive else self._last_downloaded_filename
 
         if needs_post_trim and time_range and final_file and os.path.exists(final_file):
             final_file = self._trim_media_file(final_file, time_range[0], time_range[1])
@@ -1405,29 +1411,12 @@ class DownloadWorker(QRunnable):
 
         if is_audio and final_file and os.path.exists(final_file) and not final_file.lower().endswith(('.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg')):
             logger.info(f"[VOD] Пост-извлечение MP3 звука из видео: {final_file}")
-            self.task.update_progress(96, "Извлечение MP3 звука...")
-            mp3_path = os.path.splitext(final_file)[0] + '.mp3'
-            cmd = [
-                self.ffmpeg_path, '-y',
-                '-i', final_file,
-                '-vn',
-                '-acodec', 'libmp3lame',
-                '-b:a', '320k',
-                mp3_path
-            ]
-            try:
-                creationflags = 0x08000000 if sys.platform == 'win32' else 0
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
-                if res.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1024:
-                    try:
-                        os.remove(final_file)
-                    except OSError:
-                        pass
-                    final_file = mp3_path
-            except Exception as e_conv:
-                logger.warning(f"Ошибка пост-конвертации в MP3: {e_conv}")
+            final_file = self._extract_mp3(final_file)
 
         if final_file and os.path.exists(final_file) and os.path.getsize(final_file) > 1024:
+            if not is_audio:
+                final_file = self._apply_video_height(final_file)
+                self._last_downloaded_filename = final_file
             base_fname = os.path.splitext(os.path.basename(final_file))[0]
             if getattr(self.task, 'custom_title', None):
                 self.task.title = self.task.custom_title
@@ -1702,38 +1691,15 @@ class DownloadWorker(QRunnable):
                         self.task.update_progress(pct, f"Скачивание... {speed_str}".strip())
             r.close()
 
-        if os.path.exists(target_path):
-            try:
-                os.remove(target_path)
-            except OSError:
-                pass
-        os.rename(part_path, target_path)
+        os.replace(part_path, target_path)
 
         is_audio_mode = getattr(self.task, 'audio_only', False) or getattr(self.task, 'quality_override', '') in ('audio_only', 'audio_mp3') or getattr(self.task, 'quality_badge', '') in ('MP3', 'AUDIO')
         if is_audio_mode and os.path.exists(target_path) and not target_path.lower().endswith(('.mp3', '.m4a', '.aac', '.flac', '.wav', '.ogg')):
-            self.task.update_progress(96, "Извлечение MP3 звука...")
-            mp3_path = os.path.splitext(target_path)[0] + '.mp3'
-            cmd = [
-                self.ffmpeg_path, '-y',
-                '-i', target_path,
-                '-vn',
-                '-acodec', 'libmp3lame',
-                '-b:a', '320k',
-                mp3_path
-            ]
-            try:
-                creationflags = 0x08000000 if sys.platform == 'win32' else 0
-                res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=creationflags)
-                if res.returncode == 0 and os.path.exists(mp3_path) and os.path.getsize(mp3_path) > 1024:
-                    try:
-                        os.remove(target_path)
-                    except OSError:
-                        pass
-                    target_path = mp3_path
-            except Exception as e_conv:
-                logger.warning(f"Ошибка конвертации в MP3: {e_conv}")
+            target_path = self._extract_mp3(target_path)
 
         if os.path.exists(target_path) and os.path.getsize(target_path) > 1024:
+            if not is_audio_mode:
+                target_path = self._apply_video_height(target_path)
             base_fname = os.path.splitext(os.path.basename(target_path))[0]
             if getattr(self.task, 'custom_title', None):
                 self.task.title = self.task.custom_title
@@ -1755,80 +1721,16 @@ class DownloadWorker(QRunnable):
             self.signals.progress.emit(99, "Обрезка отрезка...")
         except Exception:
             pass
-        base, ext = os.path.splitext(file_path)
-        tmp_cut = f"{base}_cut{ext}"
-
-        # 1. Сначала пробуем мгновенный stream copy (-c copy)
-        cmd_copy = [
-            self.ffmpeg_path, '-y',
-            '-ss', str(float(start_s)),
-            '-to', str(float(end_s)),
-            '-i', file_path,
-            '-c', 'copy',
-            '-avoid_negative_ts', 'make_zero',
-            tmp_cut
-        ]
-        creationflags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-        success = False
+        args = [self.ffmpeg_path, '-y', '-ss', str(float(start_s)),
+                '-to', str(float(end_s)), '-i', file_path]
         try:
-            r = subprocess.run(
-                cmd_copy,
-                capture_output=True,
-                text=True,
-                timeout=60,
-                creationflags=creationflags,
-                encoding='utf-8',
-                errors='replace'
-            )
-            if r.returncode == 0 and os.path.exists(tmp_cut) and os.path.getsize(tmp_cut) > 1024:
-                success = True
-            else:
-                logger.warning(f"[VOD] Stream copy завершился с кодом {r.returncode}")
-        except Exception as e:
-            logger.warning(f"[VOD] Stream copy вызвал ошибку: {e}")
-
-        # 2. Если copy не подошёл, обрезаем с быстрой перекодировкой
-        if not success:
-            logger.info("[VOD] Обрезка с быстрой перекодировкой через FFmpeg...")
-            cmd_encode = [
-                self.ffmpeg_path, '-y',
-                '-ss', str(float(start_s)),
-                '-to', str(float(end_s)),
-                '-i', file_path,
-                '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
-                '-c:a', 'aac', '-b:a', '192k',
-                '-movflags', '+faststart',
-                tmp_cut
-            ]
-            try:
-                r = subprocess.run(
-                    cmd_encode,
-                    capture_output=True,
-                    text=True,
-                    timeout=180,
-                    creationflags=creationflags,
-                    encoding='utf-8',
-                    errors='replace'
-                )
-                if r.returncode == 0 and os.path.exists(tmp_cut) and os.path.getsize(tmp_cut) > 1024:
-                    success = True
-                else:
-                    logger.error(f"[VOD] Перекодирование завершилось с кодом {r.returncode}")
-            except Exception as e:
-                logger.error(f"[VOD] Ошибка перекодирования отрезка: {e}")
-
-        if success and os.path.exists(tmp_cut) and os.path.getsize(tmp_cut) > 1024:
-            try:
-                os.replace(tmp_cut, file_path)
-                logger.info(f"[VOD] Успешно сохранён отрезок: {file_path}")
-                return file_path
-            except Exception:
-                try:
-                    os.remove(file_path)
-                    os.rename(tmp_cut, file_path)
-                    return file_path
-                except Exception:
-                    return tmp_cut
+            run_ffmpeg([*args, '-c', 'copy', '-avoid_negative_ts', 'make_zero', file_path],
+                       file_path, timeout=60)
+        except (RuntimeError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Stream copy failed, retrying with encoding: %s", exc)
+            run_ffmpeg([*args, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '22',
+                        '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', file_path],
+                       file_path, timeout=180)
         return file_path
 
     def _run_twitch_stream(self, save_path):
@@ -1873,110 +1775,96 @@ class DownloadWorker(QRunnable):
                         except Exception as e:
                             logger.warning(f"Ошибка загрузки куки: {e}")
 
+        logger.info("[TWITCH] Получаем прямую ссылку на поток (БЕЗ скачивания)...")
         try:
-            logger.info("[TWITCH] Получаем прямую ссылку на поток (БЕЗ скачивания)...")
-            try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(self.task.url, download=False)
+        except Exception as e:
+            err_str = str(e).lower()
+            if ('cookie' in err_str or 'dpapi' in err_str) and ('cookiesfrombrowser' in ydl_opts or 'cookiefile' in ydl_opts):
+                logger.warning(f"[TWITCH] Сбой из-за куки ({e}), повторяем без куки...")
+                ydl_opts.pop('cookiesfrombrowser', None)
+                ydl_opts.pop('cookiefile', None)
                 with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                     info = ydl.extract_info(self.task.url, download=False)
-            except Exception as e:
-                err_str = str(e).lower()
-                if ('cookie' in err_str or 'dpapi' in err_str) and ('cookiesfrombrowser' in ydl_opts or 'cookiefile' in ydl_opts):
-                    logger.warning(f"[TWITCH] Сбой из-за куки ({e}), повторяем без куки...")
-                    ydl_opts.pop('cookiesfrombrowser', None)
-                    ydl_opts.pop('cookiefile', None)
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(self.task.url, download=False)
-                else:
-                    raise
-            stream_url = info.get('url')
-            title = info.get('title', 'twitch_stream')
+            else:
+                raise
+        if not info or not info.get('url'):
+            raise RuntimeError(self.translator.translate('live_unavailable'))
+        self._record_live(save_path, info['url'], info.get('title') or 'twitch_stream')
 
-            if hasattr(self.task, 'custom_title') and self.task.custom_title:
-                title = self.task.custom_title
-
-            if not stream_url:
-                raise Exception("Не удалось получить ссылку на поток")
-
-            if not getattr(self.task, 'custom_title', None):
-                self.task.title = title
-            filename_tpl = str(self.settings.value('filename_template', '{title} [{quality}]') or '{title} [{quality}]')
-            q_badge = getattr(self.task, 'quality_badge', '') or getattr(self.task, 'custom_quality', '') or ''
-            base_out = StreamResolverHelper.resolve_output_template(
-                save_path=save_path,
-                template=filename_tpl,
-                task=self.task,
-                quality_tag=q_badge.replace(' ▾', '').strip(),
-                is_ytdlp=False,
-                create_dirs=True,
+    def _record_live(self, save_path, stream_url, title):
+        """Record HLS until EOF or user stop. Only publish a finalized MP4."""
+        self.task.is_stream_mode = True
+        self.task.recording_failed = False
+        if self.task.is_stop_requested():
+            self.task.set_status(self.task.Status.STOPPED)
+            return
+        self.task.title = self.task.custom_title or title or 'live'
+        template = self.settings.value('filename_template', '') or '{title} [{quality}]'
+        quality = (self.task.quality_badge or self.task.custom_quality or '').replace(' ▾', '').strip()
+        base = StreamResolverHelper.resolve_output_template(
+            save_path=save_path, template=template, task=self.task, quality_tag=quality,
+            is_ytdlp=False, create_dirs=True,
+        )
+        final = base + '.mp4'
+        self._output_template = base + '.%(ext)s'
+        self._range_suffix = ''
+        fd, capture = tempfile.mkstemp(dir=os.path.dirname(base), prefix='umd-live-', suffix='.ts')
+        os.close(fd)
+        process = None
+        stopped = False
+        try:
+            process = subprocess.Popen(
+                [self.ffmpeg_path, '-y', '-rw_timeout', '15000000', '-i', stream_url,
+                 '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy', '-flush_packets', '1', capture],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
-            final_mp4 = f"{base_out}.mp4"
-            temp_ts = f"{base_out}.ts"
-
-            logger.info(f"[TWITCH] Прямая запись через FFmpeg в: {temp_ts}")
-
-            cmd = [
-                self.ffmpeg_path,
-                '-y',
-                '-i', stream_url,
-                '-c', 'copy',
-                temp_ts
-            ]
-
-            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            process = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-
             self._monitor_running = True
-            threading.Thread(target=self._monitor_progress_twitch, args=(temp_ts,), daemon=True).start()
-
+            threading.Thread(target=self._monitor_progress_twitch, args=(capture,), daemon=True).start()
             while process.poll() is None:
                 if self._cancel_requested or self.task.is_stop_requested():
-                    logger.info("[TWITCH] Команда СТОП! Завершаем процесс FFmpeg...")
-                    process.kill()
-                    process.wait()
-                    break
-                time.sleep(1)
-
-            self._monitor_running = False
-
-            if getattr(self.task, 'is_removed', False):
-                logger.info("[TWITCH] Задача удалена из списка.")
-                if os.path.exists(temp_ts):
+                    stopped = True
                     try:
-                        os.remove(temp_ts)
-                    except OSError:
-                        pass
+                        process.communicate(input=b'q\n', timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.communicate()
+                    break
+                time.sleep(0.15)
+            self._monitor_running = False
+            if self.task.is_removed or (stopped and not os.path.getsize(capture)):
                 self.task.set_status(self.task.Status.STOPPED)
                 return
-
-            if os.path.exists(temp_ts) and os.path.getsize(temp_ts) > 1024:
-                self.task.update_progress(98, "Формирование MP4 файла...")
-                logger.info("[TWITCH] Быстрая конвертация TS -> MP4...")
-
-                remux_cmd = [
-                    self.ffmpeg_path, '-y',
-                    '-err_detect', 'ignore_err',
-                    '-i', temp_ts,
-                    '-c', 'copy',
-                    final_mp4
-                ]
-                subprocess.run(remux_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
-
-                if os.path.exists(final_mp4):
-                    try:
-                        os.remove(temp_ts)
-                    except OSError:
-                        pass
-                    logger.info("[TWITCH] Успешно: Стрим сохранен.")
-                    self.task.update_progress(100, "Скачано")
-                    self.task.set_completed(final_mp4)
-                else:
-                    self.task.set_status(self.task.Status.ERROR)
-            else:
-                logger.warning("[TWITCH] Временный файл пуст или не создан.")
+            if (process.returncode and not stopped) or not os.path.getsize(capture):
+                raise RuntimeError(self.translator.translate('live_capture_failed'))
+            self.task.set_status(self.task.Status.PROCESSING)
+            self.task.update_progress(98, self.translator.translate('live_finalizing'))
+            run_ffmpeg([self.ffmpeg_path, '-y', '-i', capture, '-c', 'copy', final], final,
+                       should_publish=lambda: not self.task.is_removed)
+            if self.task.is_removed:
                 self.task.set_status(self.task.Status.STOPPED)
-
-        except Exception as e:
-            logger.error(f"[TWITCH] Ошибка: {e}")
+                return
+            final = self._apply_video_height(final)
+            self.task.info_updated.emit()
+            self.task.set_completed(final)
+        except Exception:
+            self.task.recording_failed = True
+            if os.path.isfile(capture) and os.path.getsize(capture):
+                logger.warning("Live capture preserved at %s", capture)
+            raise
+        finally:
             self._monitor_running = False
-            friendly_err = StreamResolverHelper.format_user_friendly_error(str(e), self.translator)
-            self.task.set_error(friendly_err)
+            if process is not None:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+                if process.stdin is not None:
+                    process.stdin.close()
+            # Keep nonempty captures for recovery when remuxing failed.
+            if self.task.is_removed or not self.task.recording_failed or not os.path.getsize(capture):
+                try:
+                    os.remove(capture)
+                except OSError as exc:
+                    logger.warning("Cannot remove temporary recording: %s", exc)

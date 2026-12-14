@@ -7,6 +7,7 @@ import threading
 import logging
 import html
 import uuid
+import secrets
 
 class _LazyTelebot:
     _module = None
@@ -82,40 +83,91 @@ class TelegramBotManager:
         self._current_pin = saved_pin if (saved_pin and len(saved_pin) == 6 and saved_pin.isdigit()) else ''
         whitelist_raw = str(self.settings.value('tg_whitelist_users', '') or '').strip()
         self._whitelist_users = [w.strip() for w in whitelist_raw.split(',') if w.strip() and w.strip() != 'None']
+        self._silent_mode = bool(self.settings.value('tg_silent_mode', False, type=bool))
+        self._speed_limit = int(self.settings.value('speed_limit', 0, type=int) or 0)
 
     def _run_on_main_thread(self, fn, args):
         try:
             fn(*args)
         except Exception as e:
-            logger.error(f"[TelegramBot] Ошибка выполнения в GUI потоке: {e}", exc_info=True)
+            logger.exception(f"[TelegramBot] Ошибка выполнения в GUI потоке: {e}")
 
     def dispatch_to_main_thread(self, fn, *args):
         self.signals.dispatch_main.emit(fn, args)
+
+    def _is_main_qt_thread(self) -> bool:
+        try:
+            from PyQt6.QtCore import QCoreApplication, QThread
+            app = QCoreApplication.instance()
+            if app is None:
+                return True
+            return QThread.currentThread() == app.thread()
+        except Exception:
+            return True
+
+    def _save_setting(self, key: str, value):
+        def _apply():
+            self.settings.setValue(key, value)
+            self.settings.sync()
+
+        if self._is_main_qt_thread():
+            _apply()
+        else:
+            self.dispatch_to_main_thread(_apply)
+
+    def _remove_setting(self, key: str):
+        def _apply():
+            self.settings.remove(key)
+            self.settings.sync()
+
+        if self._is_main_qt_thread():
+            _apply()
+        else:
+            self.dispatch_to_main_thread(_apply)
+
+    def _prune_sessions(self, store: dict, ttl_seconds: float = 3600.0, max_items: int = 100):
+        now = time.time()
+        expired = [k for k, v in store.items() if now - float(v.get('time', now)) > ttl_seconds]
+        for k in expired:
+            store.pop(k, None)
+        while len(store) >= max_items:
+            oldest_key = min(store, key=lambda k: float(store[k].get('time', 0)))
+            store.pop(oldest_key, None)
 
     # ------------------ БЕЗОПАСНОСТЬ И АВТОРИЗАЦИЯ ------------------
 
     def get_or_create_pin(self) -> str:
         if self._current_pin and len(self._current_pin) == 6 and self._current_pin.isdigit():
             return self._current_pin
-        pin = str(self.settings.value('tg_auth_pin', '') or '').strip()
+        pin = str(self.settings.value('tg_auth_pin', '') or '').strip() if self._is_main_qt_thread() else ''
         if not pin or len(pin) != 6 or not pin.isdigit():
-            import random
-            pin = f"{random.randint(100000, 999999)}"
-            self.settings.setValue('tg_auth_pin', pin)
-            self.settings.sync()
+            pin = f"{secrets.randbelow(900000) + 100000}"
+            self._save_setting('tg_auth_pin', pin)
         self._current_pin = pin
         return pin
 
     def generate_new_pin(self) -> str:
-        import random
-        pin = f"{random.randint(100000, 999999)}"
+        pin = f"{secrets.randbelow(900000) + 100000}"
         self._current_pin = pin
-        self.settings.setValue('tg_auth_pin', pin)
-        self.settings.sync()
+        self._save_setting('tg_auth_pin', pin)
         return pin
 
+    def is_admin(self, chat_id, user_id=None) -> bool:
+        admin_id = self._admin_chat_id or (
+            str(self.settings.value('tg_admin_chat_id', '') or '').strip()
+            if self._is_main_qt_thread() else ''
+        )
+        if not admin_id or admin_id == 'None':
+            return False
+        c_id = str(chat_id).strip()
+        u_id = str(user_id).strip() if user_id else c_id
+        return c_id == admin_id or u_id == admin_id
+
     def is_user_authorized(self, chat_id, user_id=None) -> bool:
-        admin_id = self._admin_chat_id or str(self.settings.value('tg_admin_chat_id', '') or '').strip()
+        admin_id = self._admin_chat_id or (
+            str(self.settings.value('tg_admin_chat_id', '') or '').strip()
+            if self._is_main_qt_thread() else ''
+        )
         c_id = str(chat_id).strip()
         u_id = str(user_id).strip() if user_id else c_id
 
@@ -127,7 +179,7 @@ class TelegramBotManager:
             return True
 
         whitelist = self._whitelist_users
-        if not whitelist:
+        if not whitelist and self._is_main_qt_thread():
             whitelist_raw = str(self.settings.value('tg_whitelist_users', '') or '').strip()
             whitelist = [w.strip() for w in whitelist_raw.split(',') if w.strip() and w.strip() != 'None']
             self._whitelist_users = whitelist
@@ -141,24 +193,21 @@ class TelegramBotManager:
         c_str = str(chat_id).strip()
         if not self._admin_chat_id:
             self._admin_chat_id = c_str
-            self.settings.setValue('tg_admin_chat_id', c_str)
-            self.settings.sync()
+            self._save_setting('tg_admin_chat_id', c_str)
             logger.info(f"[TelegramBot] Администратор успешно привязан: chat_id={c_str}")
             self.signals.admin_paired.emit(c_str)
         else:
             if c_str != self._admin_chat_id and c_str not in self._whitelist_users:
                 self._whitelist_users.append(c_str)
-                self.settings.setValue('tg_whitelist_users', ','.join(self._whitelist_users))
-                self.settings.sync()
+                self._save_setting('tg_whitelist_users', ','.join(self._whitelist_users))
                 logger.info(f"[TelegramBot] Пользователь добавлен в белый список: chat_id={c_str}")
         self.last_chat_id = chat_id
 
     def unbind_admin(self):
         self._admin_chat_id = ""
         self._whitelist_users = []
-        self.settings.remove('tg_admin_chat_id')
-        self.settings.remove('tg_whitelist_users')
-        self.settings.sync()
+        self._remove_setting('tg_admin_chat_id')
+        self._remove_setting('tg_whitelist_users')
         new_pin = self.generate_new_pin()
         logger.info("[TelegramBot] Привязка аккаунтов сброшена.")
         self.signals.admin_paired.emit("")
@@ -377,7 +426,7 @@ class TelegramBotManager:
 
         elif cmd == '/speed':
             if not arg:
-                curr_spd = self.settings.value('speed_limit', 0, type=int) or 0
+                curr_spd = self._speed_limit
                 if curr_spd <= 0:
                     spd_str = "Без ограничений"
                 elif curr_spd >= 1024 * 1024:
@@ -427,21 +476,25 @@ class TelegramBotManager:
                 self.bot.send_message(chat_id, f"Ошибка чтения логов: {e}")
 
         elif cmd == '/silent':
-            curr = self.settings.value('tg_silent_mode', False, type=bool)
+            curr = self._silent_mode
             if arg.lower() in ('on', '1', 'true', 'да', 'вкл'):
                 new_state = True
             elif arg.lower() in ('off', '0', 'false', 'нет', 'выкл'):
                 new_state = False
             else:
                 new_state = not curr
-            self.settings.setValue('tg_silent_mode', new_state)
-            self.settings.sync()
+            self._silent_mode = new_state
+            self._save_setting('tg_silent_mode', new_state)
             if new_state:
                 self.bot.send_message(chat_id, "🔕 <b>Тихий режим включен.</b> Все последующие уведомления будут приходить без звука.", parse_mode='HTML')
             else:
                 self.bot.send_message(chat_id, "🔔 <b>Тихий режим выключен.</b> Звуковые уведомления активны.", parse_mode='HTML')
 
         elif cmd == '/power':
+            user_id = str(message.from_user.id if message.from_user else chat_id)
+            if not self.is_admin(chat_id, user_id):
+                self.bot.send_message(chat_id, "⛔ Эта команда доступна только администратору.")
+                return
             markup = InlineKeyboardMarkup()
             markup.row(
                 InlineKeyboardButton("💤 Спящий режим", callback_data="tgpwr:sleep"),
@@ -451,6 +504,10 @@ class TelegramBotManager:
             self.bot.send_message(chat_id, "⚡ <b>Управление питанием компьютера:</b>\nВыберите действие:", reply_markup=markup, parse_mode='HTML')
 
         elif cmd == '/unbind':
+            user_id = str(message.from_user.id if message.from_user else chat_id)
+            if not self.is_admin(chat_id, user_id):
+                self.bot.send_message(chat_id, "⛔ Эта команда доступна только администратору.")
+                return
             self.unbind_admin()
             self.bot.send_message(chat_id, "🔓 <b>Привязка снята.</b> Теперь бот ждет нового подключения по /auth.", parse_mode='HTML')
 
@@ -473,8 +530,8 @@ class TelegramBotManager:
         return 0
 
     def _apply_speed_limit(self, limit_bytes: int):
-        self.settings.setValue('speed_limit', limit_bytes)
-        self.settings.sync()
+        self._speed_limit = limit_bytes
+        self._save_setting('speed_limit', limit_bytes)
         if hasattr(self, 'main_window') and self.main_window:
             self.dispatch_to_main_thread(self.main_window.set_quick_speed_limit, limit_bytes)
 
@@ -507,9 +564,11 @@ class TelegramBotManager:
                 dur_str = f"{int(duration // 60)}:{int(duration % 60):02d}" if duration else ""
 
                 sess_id = uuid.uuid4().hex[:8]
+                self._prune_sessions(self._search_sessions)
                 self._search_sessions[sess_id] = {
                     'url': vid_url,
-                    'title': title
+                    'title': title,
+                    'time': time.time(),
                 }
 
                 desc = f"<b>{idx}. {html.escape(title)}</b>"
@@ -848,6 +907,7 @@ class TelegramBotManager:
 
         text = f"{header}{size_block}\n\n<b>Выберите качество для загрузки на ПК:</b>"
 
+        self._prune_sessions(self._single_video_sessions)
         sess = {
             'id': sess_id,
             'task': task,
@@ -1114,8 +1174,14 @@ class TelegramBotManager:
             except Exception:
                 pass
 
-        # Управление питанием ПК
+        # Управление питанием ПК (только для администратора)
         elif action == 'tgpwr':
+            if not self.is_admin(chat_id, user_id):
+                try:
+                    self.bot.answer_callback_query(call.id, "⛔ Доступно только администратору.")
+                except Exception:
+                    pass
+                return
             pwr_mode = sess_id
             if pwr_mode == 'cancel':
                 self.bot.edit_message_text("Отменено.", chat_id=chat_id, message_id=call.message.message_id)
@@ -1129,14 +1195,20 @@ class TelegramBotManager:
             self.bot.edit_message_text(f"Вы уверены, что хотите <b>{action_desc}</b>?", chat_id=chat_id, message_id=call.message.message_id, reply_markup=markup, parse_mode='HTML')
 
         elif action == 'tgpwrok':
+            if not self.is_admin(chat_id, user_id):
+                try:
+                    self.bot.answer_callback_query(call.id, "⛔ Доступно только администратору.")
+                except Exception:
+                    pass
+                return
             pwr_mode = sess_id
             import subprocess
             if pwr_mode == 'sleep':
                 self.bot.edit_message_text("💤 Компьютер переводится в спящий режим...", chat_id=chat_id, message_id=call.message.message_id)
-                subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"])
+                subprocess.run(["rundll32.exe", "powrprof.dll,SetSuspendState", "0,1,0"], check=False, timeout=10)
             elif pwr_mode == 'shutdown':
                 self.bot.edit_message_text("🔌 Компьютер выключается...", chat_id=chat_id, message_id=call.message.message_id)
-                subprocess.run(["shutdown", "/s", "/t", "5"])
+                subprocess.run(["shutdown", "/s", "/t", "5"], check=False, timeout=10)
 
         # Интерактивные серии KinoPub / AnimeGo
         elif action in ('tgv', 'tgq', 'tge', 'tgback', 'tgc'):
@@ -1417,7 +1489,7 @@ class TelegramBotManager:
         target_chat_id = chat_id or self.last_chat_id
         if not self._is_running or not target_chat_id:
             return False
-        is_silent = self.settings.value('tg_silent_mode', False, type=bool)
+        is_silent = self._silent_mode
         self._msg_queue.put(('msg', target_chat_id, text, reply_markup, is_silent))
         return True
 
@@ -1431,7 +1503,7 @@ class TelegramBotManager:
         if size_mb > 49.0:
             self.send_message(f"Файл '{os.path.basename(file_path)}' ({size_mb:.1f} MB) превышает лимит Telegram (50 MB) и сохранен на вашем ПК.", chat_id=target_chat_id)
             return False
-        is_silent = self.settings.value('tg_silent_mode', False, type=bool)
+        is_silent = self._silent_mode
         self._msg_queue.put(('file', target_chat_id, file_path, caption, is_silent))
         return True
 

@@ -7,17 +7,34 @@ import time
 import subprocess
 from urllib.parse import urlparse
 
-from PyQt6.QtCore import QObject, pyqtSignal, QRunnable
+from PyQt6.QtCore import QObject, pyqtSignal, QRunnable, QTimer
 from PyQt6.QtWidgets import QMessageBox
 
 import threading
-from .threads import InfoWorker, DownloadWorker, ThumbnailWorker, UniversalSnifferWorker, _LazyModule
+from .threads import (
+    InfoWorker,
+    DownloadWorker,
+    ThumbnailWorker,
+    UniversalSnifferWorker,
+    SettingsSnapshot,
+    _LazyModule,
+    _request_with_tls_fallback,
+)
+from .path_manager import get_data_dir, get_downloads_dir
+from .media_output import url_height
+from .queue_store import (
+    check_disk_space_for_task,
+    is_retryable_download_error,
+    load_queue_file,
+    save_queue_file,
+)
 
 requests = _LazyModule('requests')
 from .download_task import (
     DownloadTask,
     estimate_task_filesize,
     extract_task_heights,
+    format_height_label,
     resolve_nearest_height,
 )
 from .extractors import find_extractor_for_url
@@ -453,8 +470,8 @@ def extract_best_link(streams_raw, target_res=1080):
         if valid_fallback:
             valid_fallback.sort(key=lambda x: x[0], reverse=True)
             chosen_url = valid_fallback[0][1]
-            q_match = re.search(r'[/_](\d{3,4})p?[\._/]', chosen_url)
-            q_str = f"{q_match.group(1)}p" if q_match else None
+            height = url_height(chosen_url)
+            q_str = f"{height}p" if height else None
             return chosen_url, q_str
         return None, None
 
@@ -500,7 +517,7 @@ class LampaScannerWorker(QRunnable):
     def __init__(self, url, settings=None):
         super().__init__()
         self.url = url
-        self.settings = settings
+        self.settings = SettingsSnapshot(settings) if settings is not None else None
         self.signals = LampaWorkerSignals()
 
     def run(self):
@@ -562,9 +579,9 @@ class LampaScannerWorker(QRunnable):
 
             if stream_url:
                 if not quality_str:
-                    q_match = re.search(r'[/_](\d{3,4})p?[\._/]', stream_url)
-                    if q_match:
-                        quality_str = f"{q_match.group(1)}p"
+                    height = url_height(stream_url)
+                    if height:
+                        quality_str = f"{height}p"
 
                 safe_title = re.sub(r'[\\/*?:"<>|]', "", custom_title).strip()
                 self.signals.finished.emit([{
@@ -595,7 +612,7 @@ class KinoPubFetchWorker(QRunnable):
     def __init__(self, url, settings=None):
         super().__init__()
         self.url = url
-        self.settings = settings
+        self.settings = SettingsSnapshot(settings) if settings is not None else None
         self.signals = KinoPubFetchSignals()
         self._cancel_requested = threading.Event()
         self.driver = None
@@ -902,7 +919,7 @@ class KinoPubSeriesWorker(QRunnable):
         self.targets = targets
         self.cookies = cookies
         self.favs = favs
-        self.settings = settings
+        self.settings = SettingsSnapshot(settings) if settings is not None else None
         self.signals = KinoPubSeriesSignals()
         self._cancel_requested = threading.Event()
 
@@ -1167,7 +1184,7 @@ class CustomExtractorFetchWorker(QRunnable):
                 self.signals.ready.emit(meta, self.extractor)
         except Exception as e:
             if not self._is_cancelled:
-                logger.error(f"[CustomExtractor] Ошибка извлечения {self.url}: {e}", exc_info=True)
+                logger.exception(f"[CustomExtractor] Ошибка извлечения {self.url}: {e}")
                 self.signals.error.emit(str(e))
 
 
@@ -1178,6 +1195,7 @@ class DownloadManager(QObject):
     tasks_reordered = pyqtSignal()
     download_started = pyqtSignal()
     all_downloads_finished = pyqtSignal()
+    queue_stopped = pyqtSignal()
     status_updated = pyqtSignal(str)
     summary_updated = pyqtSignal(str)
     active_threads_changed = pyqtSignal(int, int)
@@ -1196,27 +1214,115 @@ class DownloadManager(QObject):
         self.is_downloading_active = False
         self._workers = {}
         self._sniffer_workers = {}
+        self._retry_timers = {}
         self._active_series_workers = []
         self.max_thumbnail_workers = 5
         self.active_thumbnail_workers = 0
         self.thumbnail_queue = []
+        self._queue_save_timer = QTimer(self)
+        self._queue_save_timer.setSingleShot(True)
+        self._queue_save_timer.setInterval(600)
+        self._queue_save_timer.timeout.connect(self.save_queue)
 
     def _run_on_main(self, fn, args):
         try:
             fn(*args)
         except Exception as e:
-            logger.error(f"[DownloadManager] Ошибка выполнения в GUI потоке: {e}", exc_info=True)
+            logger.exception(f"[DownloadManager] Ошибка выполнения в GUI потоке: {e}")
 
     def run_on_main(self, fn, *args):
         self.dispatch_main.emit(fn, args)
 
     def _add_and_start_task(self, task):
+        if self._has_active_url(task.url):
+            return
         self.tasks.append(task)
         self.task_added.emit(task)
         if task.thumbnail_url:
             self.queue_thumbnail_load(task.thumbnail_url, task)
+        self._schedule_queue_save()
         self.start_task(task)
         self._update_summary()
+
+    def _get_queue_file_path(self) -> str:
+        return os.path.join(get_data_dir(), 'queue.json')
+
+    def _schedule_queue_save(self):
+        if hasattr(self, '_queue_save_timer') and self._queue_save_timer is not None:
+            self._queue_save_timer.start()
+
+    def save_queue(self) -> bool:
+        if hasattr(self, '_queue_save_timer') and self._queue_save_timer is not None and self._queue_save_timer.isActive():
+            self._queue_save_timer.stop()
+        return save_queue_file(self._get_queue_file_path(), self.tasks)
+
+    def restore_queue(self, entries=None) -> int:
+        if entries is None:
+            entries = load_queue_file(self._get_queue_file_path())
+        if not entries:
+            return 0
+        restored = 0
+        existing_keys = {self._canonical_dedup_key(t.url) for t in self.tasks if getattr(t, 'url', None)}
+        for item in entries:
+            url = (item.get('url') or '').strip()
+            if not url:
+                continue
+            dedup_key = self._canonical_dedup_key(url)
+            if dedup_key and dedup_key in existing_keys:
+                continue
+            if dedup_key:
+                existing_keys.add(dedup_key)
+
+            task = DownloadTask(url)
+            task.original_url = item.get('original_url') or url
+            task.title = item.get('title') or '...'
+            task.custom_title = item.get('custom_title')
+            task.platform = item.get('platform') or 'Unknown'
+            task.quality_badge = item.get('quality_badge') or ''
+            task.custom_quality = item.get('custom_quality')
+            task.quality_override = item.get('quality_override')
+            task.audio_only = bool(item.get('audio_only', False))
+            task.thumbnail_url = item.get('thumbnail_url')
+            tr = item.get('time_range')
+            if isinstance(tr, list) and len(tr) == 2:
+                task.time_range = (tr[0], tr[1])
+            task.time_range_str = item.get('time_range_str') or ''
+            task.series_name = item.get('series_name') or ''
+            task.season_name = item.get('season_name') or ''
+            task.episode_name = item.get('episode_name') or ''
+            task.file_size_str = item.get('file_size_str') or ''
+            raw_sz = item.get('raw_file_size_bytes') or 0
+            if raw_sz:
+                task._raw_file_size_bytes = raw_sz
+            task.is_direct_stream = bool(item.get('is_direct_stream', False))
+            task.referer = item.get('referer')
+            if isinstance(item.get('available_streams'), dict) and item['available_streams']:
+                task.available_streams = dict(item['available_streams'])
+
+            saved_status = (item.get('status') or 'pending').lower()
+            if saved_status == 'stopped':
+                task.set_status(DownloadTask.Status.STOPPED)
+            elif saved_status == 'error':
+                task.error_message = item.get('error_message') or ''
+                task.set_status(DownloadTask.Status.ERROR)
+            else:
+                task.set_status(DownloadTask.Status.PENDING)
+
+            task.thumbnail_load_requested.connect(self.queue_thumbnail_load)
+            task._skip_auto_start_once = True
+            self.tasks.append(task)
+            self.task_added.emit(task)
+            if task.thumbnail_url:
+                self.queue_thumbnail_load(task.thumbnail_url, task)
+            if (task.title == '...' or item.get('refresh_live')) and task.status == DownloadTask.Status.PENDING:
+                task.set_status(DownloadTask.Status.FETCHING_INFO)
+                self.fetch_video_info(task)
+            restored += 1
+
+        if restored > 0:
+            self._update_summary()
+            logger.info(f"[DownloadManager] Восстановлено задач из queue.json: {restored}")
+        return restored
 
     def _update_summary(self):
         total = len(self.tasks)
@@ -1277,13 +1383,21 @@ class DownloadManager(QObject):
         except Exception:
             return raw
 
-    def add_urls(self, urls, quality_override=None, is_from_bot=False, prompt_time_range=False):
-        active_statuses = (
-            DownloadTask.Status.DOWNLOADING,
-            DownloadTask.Status.PENDING,
-            DownloadTask.Status.FETCHING_INFO,
+    def _has_active_url(self, url):
+        key = self._canonical_dedup_key(url)
+        return any(
+            task.status in (DownloadTask.Status.FETCHING_INFO, DownloadTask.Status.PENDING,
+                            DownloadTask.Status.DOWNLOADING, DownloadTask.Status.PROCESSING)
+            and (self._canonical_dedup_key(task.url) == key
+                 or self._canonical_dedup_key(task.original_url) == key)
+            for task in self.tasks
         )
+
+    def add_urls(self, urls, quality_override=None, is_from_bot=False, prompt_time_range=False):
+        added = []
         for url in urls:
+            if not isinstance(url, str) or not url.strip():
+                continue
             url = self._normalize_url(url)
 
             if "vi3000" in url or "cub" in url or "lampa" in url:
@@ -1300,21 +1414,7 @@ class DownloadManager(QObject):
                 continue
 
             # Предотвращаем дублирование активных или ожидающих задач (с учётом original_url и трекинг-параметров)
-            new_key = self._canonical_dedup_key(url)
-            is_dup = False
-            for t in self.tasks:
-                if t.status not in active_statuses:
-                    continue
-                if t.url == url or getattr(t, 'original_url', None) == url:
-                    is_dup = True
-                    break
-                if new_key and (
-                    self._canonical_dedup_key(t.url) == new_key
-                    or self._canonical_dedup_key(getattr(t, 'original_url', '') or '') == new_key
-                ):
-                    is_dup = True
-                    break
-            if is_dup:
+            if self._has_active_url(url):
                 logger.info(f"[DownloadManager] Пропуск дубликата ссылки: {url}")
                 continue
 
@@ -1332,9 +1432,12 @@ class DownloadManager(QObject):
             task.thumbnail_load_requested.connect(self.queue_thumbnail_load)
             self.tasks.append(task)
             self.task_added.emit(task)
+            added.append(task)
             self.fetch_video_info(task)
 
+        self._schedule_queue_save()
         self._update_summary()
+        return added
 
     def queue_thumbnail_load(self, url, task):
         self.thumbnail_queue.append((url, task))
@@ -1363,13 +1466,22 @@ class DownloadManager(QObject):
         self.thread_pool.start(worker)
 
     def on_info_fetched(self, task, info):
+        if task.is_stop_requested() or task not in self.tasks:
+            return
         if hasattr(task, 'custom_title') and task.custom_title:
             info['title'] = task.custom_title
         if hasattr(task, 'custom_quality') and task.custom_quality:
             info['quality_badge'] = task.custom_quality
         task.update_info(info)
         self._apply_preferred_quality_badge(task, info)
-        self._update_summary()
+        self._metadata_ready(task)
+
+    def _metadata_ready(self, task):
+        self._schedule_queue_save()
+        if self.is_downloading_active and task.status in (DownloadTask.Status.PENDING, DownloadTask.Status.ERROR):
+            self._advance_queue()
+        else:
+            self._update_summary()
 
     def _query_direct_stream_size(self, task):
         """Быстро запрашивает размер прямого видеопотока через HEAD/GET-запрос без тяжелого yt-dlp"""
@@ -1385,12 +1497,11 @@ class DownloadManager(QObject):
                     headers.update(task.http_headers)
                 session = requests.Session()
                 session.trust_env = False
-                session.verify = False
 
                 if '.m3u8' in task.url.lower():
                     # Для HLS плейлиста HEAD вернет размер текстового файла (.m3u8 ~600 байт).
                     # Считываем манифест и рассчитываем реальный вес серии по BANDWIDTH и длительности!
-                    r = session.get(task.url, headers=headers, timeout=5, verify=False)
+                    r = _request_with_tls_fallback(session, 'GET', task.url, headers=headers, timeout=5)
                     if r.status_code == 200 and '#EXTM3U' in r.text:
                         stream_infs = re.findall(r'BANDWIDTH=(\d+)(?:.*?RESOLUTION=(\d+)x(\d+))?', r.text)
                         target_h = None
@@ -1437,26 +1548,20 @@ class DownloadManager(QObject):
                             if est_size > 5 * 1024 * 1024:
                                 self.run_on_main(task.set_file_size, est_size)
                                 self.run_on_main(task.info_updated.emit)
-                        if task.status == DownloadTask.Status.FETCHING_INFO:
-                            self.run_on_main(task.set_status, DownloadTask.Status.PENDING)
                     return
 
-                r = session.head(task.url, headers=headers, timeout=5, allow_redirects=True, verify=False)
+                r = _request_with_tls_fallback(session, 'HEAD', task.url, headers=headers, timeout=5, allow_redirects=True)
                 cl = r.headers.get('Content-Length')
                 if cl and cl.isdigit():
                     sz = int(cl)
                     if sz > 100 * 1024:
                         self.run_on_main(task.set_file_size, sz)
                         # Создаем базовые форматы для прямого MP4 видео
-                        target_h = 360
+                        target_h = url_height(task.url)
                         q_badge = getattr(task, 'quality_badge', '') or getattr(task, 'custom_quality', '')
-                        m_h = re.search(r'(\d+)', q_badge)
-                        if m_h:
-                            target_h = int(m_h.group(1))
-                        else:
-                            m_url = re.search(r'[/_](\d{3,4})p?[\._/]', task.url)
-                            if m_url:
-                                target_h = int(m_url.group(1))
+                        match = re.search(r'(\d{3,4})p', q_badge, re.I)
+                        if match:
+                            target_h = int(match[1])
 
                         info_dict = getattr(task, 'info', {}) or {}
                         av_streams = getattr(task, 'available_streams', None) or info_dict.get('available_streams')
@@ -1468,9 +1573,9 @@ class DownloadManager(QObject):
                                 dummy_formats.append({
                                     'format_id': label,
                                     'height': alt_h,
-                                    'width': int(alt_h * 16 / 9),
-                                    'filesize': int(sz * (alt_h / target_h) ** 1.3) if target_h > 0 else sz,
-                                    'filesize_approx': int(sz * (alt_h / target_h) ** 1.3) if target_h > 0 else sz,
+                                    'width': int(alt_h * 16 / 9) if alt_h else None,
+                                    'filesize': int(sz * (alt_h / target_h) ** 1.3) if target_h and alt_h else sz,
+                                    'filesize_approx': int(sz * (alt_h / target_h) ** 1.3) if target_h and alt_h else sz,
                                     'vcodec': 'h264',
                                     'acodec': 'aac',
                                     'direct_url': s_url
@@ -1480,9 +1585,9 @@ class DownloadManager(QObject):
                             task.info = info_dict
                         elif not info_dict.get('formats'):
                             dummy_formats = [{
-                                'format_id': f"{target_h}p",
+                                'format_id': f"{target_h}p" if target_h else "direct",
                                 'height': target_h,
-                                'width': int(target_h * 16 / 9),
+                                'width': int(target_h * 16 / 9) if target_h else None,
                                 'filesize': sz,
                                 'filesize_approx': sz,
                                 'vcodec': 'h264',
@@ -1498,31 +1603,16 @@ class DownloadManager(QObject):
                                         dummy_formats.append({
                                             'format_id': f"{alt_h}p",
                                             'height': alt_h,
-                                            'width': int(alt_h * 16 / 9),
+                                            'width': int(alt_h * 16 / 9) if alt_h else None,
                                             'filesize': int(sz * (alt_h / curr_h) ** 1.3) if curr_h > 0 else 0,
                                             'filesize_approx': int(sz * (alt_h / curr_h) ** 1.3) if curr_h > 0 else 0,
                                             'vcodec': 'h264',
                                             'acodec': 'aac',
                                             'direct_url': re.sub(r'/\d{3,4}\.mp4', f'/{alt_h}.mp4', task.url)
                                         })
-                            else:
-                                for alt_h in (1080, 720, 480, 360):
-                                    if alt_h == target_h:
-                                        continue
-                                    dummy_formats.append({
-                                        'format_id': f"{alt_h}p",
-                                        'height': alt_h,
-                                        'width': int(alt_h * 16 / 9),
-                                        'filesize': int(sz * (alt_h / target_h) ** 1.3) if target_h > 0 else 0,
-                                        'filesize_approx': int(sz * (alt_h / target_h) ** 1.3) if target_h > 0 else 0,
-                                        'vcodec': 'h264',
-                                        'acodec': 'aac',
-                                    })
                             info_dict['formats'] = dummy_formats
                             task.info = info_dict
                         self.run_on_main(task.info_updated.emit)
-                        if task.status == DownloadTask.Status.FETCHING_INFO:
-                            self.run_on_main(task.set_status, DownloadTask.Status.PENDING)
             except Exception as e:
                 logger.debug(f"Direct stream size check failed for {task.url}: {e}")
 
@@ -1584,11 +1674,13 @@ class DownloadManager(QObject):
                 task.info_updated.emit()
 
     def on_info_error(self, task, error):
+        if task.is_stop_requested() or task not in self.tasks:
+            return
         logger.warning(f"[DownloadManager] yt-dlp не смог разрешить ссылку {task.url}: {error}")
 
         # Уровень 3: Каскадный фоллбэк на Универсальный сетевой перехватчик (Sniffer)
         sniffer_enabled = self.settings.value('sniffer_enabled', True, type=bool)
-        if sniffer_enabled and not getattr(task, '_sniffer_attempted', False):
+        if sniffer_enabled and is_retryable_download_error(str(error)) and not getattr(task, '_sniffer_attempted', False):
             task._sniffer_attempted = True
             logger.info(f"[DownloadManager] Запуск каскадного Universal Sniffer для {task.url}...")
             self._start_universal_sniffer(task)
@@ -1596,7 +1688,7 @@ class DownloadManager(QObject):
 
         friendly_err = StreamResolverHelper.format_user_friendly_error(str(error), self.translator)
         task.set_error(friendly_err)
-        self._update_summary()
+        self._metadata_ready(task)
 
     def start_interactive_sniffer(self, task):
         target_url = getattr(task, 'original_url', None) or task.url
@@ -1666,25 +1758,42 @@ class DownloadManager(QObject):
         self.thread_pool.start(worker)
 
     def _on_direct_stream_fallback(self, task, info):
+        if task.is_stop_requested() or task not in self.tasks:
+            return
         logger.info(f"[DownloadManager] Прямое оформление задачи из перехваченного потока {task.url}")
+        is_hls = info.get('is_hls', False) or '.m3u8' in task.url.lower()
+        variants = dict(info.get('variants') or {})
+        if is_hls and not variants:
+            def _fetch_variants():
+                fetched = {}
+                try:
+                    from .universal_sniffer import parse_hls_master_qualities
+                    session = requests.Session()
+                    r = _request_with_tls_fallback(
+                        session,
+                        'GET',
+                        task.url,
+                        headers=getattr(task, 'http_headers', None) or {},
+                        cookies=getattr(task, 'cookies', None) or {},
+                        timeout=6,
+                    )
+                    if r.status_code == 200 and '#EXT-X-STREAM-INF' in r.text:
+                        fetched = parse_hls_master_qualities(r.text, task.url)
+                except Exception as var_err:
+                    logger.debug(f"[DownloadManager] Не удалось разобрать варианты HLS: {var_err}")
+                self.run_on_main(self._finalize_direct_stream_fallback, task, info, fetched)
+
+            threading.Thread(target=_fetch_variants, daemon=True).start()
+            return
+
+        self._finalize_direct_stream_fallback(task, info, variants)
+
+    def _finalize_direct_stream_fallback(self, task, info, variants):
+        if task.is_stop_requested() or getattr(task, 'is_removed', False):
+            return
         is_hls = info.get('is_hls', False) or '.m3u8' in task.url.lower()
         is_dash = info.get('is_dash', False) or '.mpd' in task.url.lower()
         badge = "HLS" if is_hls else ("DASH" if is_dash else "VOD")
-
-        variants = dict(info.get('variants') or {})
-        if is_hls and not variants:
-            try:
-                from .universal_sniffer import parse_hls_master_qualities
-                r = requests.get(
-                    task.url,
-                    headers=getattr(task, 'http_headers', None) or {},
-                    cookies=getattr(task, 'cookies', None) or {},
-                    timeout=6,
-                )
-                if r.status_code == 200 and '#EXT-X-STREAM-INF' in r.text:
-                    variants = parse_hls_master_qualities(r.text, task.url)
-            except Exception as var_err:
-                logger.debug(f"[DownloadManager] Не удалось разобрать варианты HLS: {var_err}")
 
         if variants:
             task.available_streams = variants
@@ -1697,9 +1806,10 @@ class DownloadManager(QObject):
         task.progress_text = "Готов к загрузке"
         task.progress_updated.emit(0, "Готов к загрузке")
         task.info_updated.emit()
-        self._update_summary()
-
-        if getattr(task, 'is_from_bot', False) or self.settings.value('auto_start_downloads', False, type=bool) or self.is_downloading_active:
+        self._metadata_ready(task)
+        if not self.is_downloading_active and task.status == DownloadTask.Status.PENDING and (
+            task.is_from_bot or self.settings.value('auto_start_downloads', False, type=bool)
+        ):
             self.start_task(task)
 
     def _on_sniffer_error(self, task, err):
@@ -1712,26 +1822,76 @@ class DownloadManager(QObject):
         friendly_err = StreamResolverHelper.format_user_friendly_error(str(err), self.translator)
         task.set_error(friendly_err)
         self.status_updated.emit(self.translator.translate('waiting'))
-        self._update_summary()
+        self._metadata_ready(task)
 
     def start_all(self):
         if self.is_downloading_active: return
-        tasks_to_start = [t for t in self.tasks if t.status == DownloadTask.Status.PENDING]
-        if not tasks_to_start:
+        if not any(t.status in (DownloadTask.Status.PENDING, DownloadTask.Status.FETCHING_INFO)
+                   for t in self.tasks):
             self.status_updated.emit(self.translator.translate('no_links_to_download'))
             return
         self.is_downloading_active = True
         self.download_started.emit()
         self.status_updated.emit(self.translator.translate('starting_download'))
-        for task in tasks_to_start:
-            self.start_task(task)
+        self._advance_queue()
+
+    def _advance_queue(self, *, cancelled=False):
+        """Fill available slots, skipping deferred retries and failed preflight checks."""
+        limit = max(1, int(self.settings.value('parallel_downloads', 2)))
+        for task in self.tasks:
+            if self.active_downloads >= limit:
+                break
+            if task.status == DownloadTask.Status.PENDING and task not in self._retry_timers:
+                self.start_task(task)
+        preparing = any(t.status == DownloadTask.Status.FETCHING_INFO for t in self.tasks)
+        if not self.active_downloads and not self._retry_timers and not preparing:
+            self.is_downloading_active = False
+            if cancelled or any(t.status == DownloadTask.Status.ERROR for t in self.tasks):
+                self.queue_stopped.emit()
+            else:
+                self.all_downloads_finished.emit()
         self._update_summary()
 
     def _task_display_name(self, task):
         return getattr(task, 'custom_title', None) or (task.title if getattr(task, 'title', None) and task.title != "..." else None) or getattr(task, 'url', 'Task')
 
+    def is_retry_pending(self, task):
+        return task in self._retry_timers
+
+    @property
+    def queue_busy(self):
+        return bool(self.active_downloads or self.is_downloading_active or self._retry_timers)
+
+    def _cancel_retry_timer(self, task):
+        timer = self._retry_timers.pop(task, None)
+        if timer is not None:
+            try:
+                timer.stop()
+                timer.deleteLater()
+            except Exception:
+                pass
+
+    def _resolve_task_save_dir(self) -> str:
+        saved = str(self.settings.value('save_path', '') or '').strip() if self.settings else ''
+        return saved or get_downloads_dir()
+
+    def _estimate_task_bytes(self, task) -> int:
+        raw_sz = getattr(task, '_raw_file_size_bytes', 0) or 0
+        if raw_sz > 0:
+            return int(raw_sz)
+        info = getattr(task, 'info', None)
+        badge = getattr(task, 'quality_badge', '') or getattr(task, 'custom_quality', '') or ''
+        is_audio = bool(getattr(task, 'audio_only', False)) or str(badge).upper() in ('MP3', 'AUDIO')
+        est = estimate_task_filesize(info, badge, is_audio=is_audio)
+        return int(est) if est else 0
+
     def start_task(self, task):
-        max_concurrent = int(self.settings.value('parallel_downloads', 2))
+        if task in self._workers or task in self._retry_timers:
+            return
+        if hasattr(task, '_stop_event'):
+            task._stop_event.clear()
+
+        max_concurrent = max(1, int(self.settings.value('parallel_downloads', 2)))
         task_name = self._task_display_name(task)
         if self.active_downloads >= max_concurrent:
             logger.info(f"[DownloadManager] Задача '{task_name}' в очереди (активно: {self.active_downloads}/{max_concurrent})")
@@ -1742,53 +1902,135 @@ class DownloadManager(QObject):
             logger.warning(f"[DownloadManager] Задача с таким же URL уже скачивается, оставляем в очереди: '{task_name}'")
             return
 
+        # Проверка свободного места на диске перед началом загрузки
+        est_bytes = self._estimate_task_bytes(task)
+        save_dir = self._resolve_task_save_dir()
+        has_space, req_bytes, free_bytes = check_disk_space_for_task(save_dir, est_bytes)
+        if not has_space:
+            req_gb = req_bytes / (1024 ** 3)
+            free_gb = free_bytes / (1024 ** 3)
+            err_tpl = self.translator.translate(
+                'insufficient_disk_space_error',
+                'Недостаточно места на диске: требуется ~{required:.2f} ГБ, доступно {free:.2f} ГБ.'
+            )
+            err_text = err_tpl.format(required=req_gb, free=free_gb)
+            logger.warning(f"[DownloadManager] {err_text} Задача: '{task_name}'")
+            task.set_error(err_text)
+            self._schedule_queue_save()
+            self._update_summary()
+            return
+
         self.active_downloads += 1
         logger.info(f"[DownloadManager] Старт загрузки: '{task_name}' (активно: {self.active_downloads}/{max_concurrent})")
         task.set_status(DownloadTask.Status.DOWNLOADING)
         worker = DownloadWorker(task, self.settings, self.ffmpeg_path, self.translator)
         self._workers[task] = worker
-        worker.signals.finished.connect(lambda t=task: self.on_task_finished(t))
-        worker.signals.error.connect(lambda error, t=task: self.on_task_error(t, error))
+        # A failed worker also emits finished in its finally block.
+        worker.signals.finished.connect(lambda: self.on_task_finished(task, worker))
+        worker.signals.error.connect(lambda error: self.on_task_error(task, error, worker))
         self.thread_pool.start(worker)
         self._update_summary()
 
-    def on_task_finished(self, task):
-        task_name = self._task_display_name(task)
-        logger.info(f"[DownloadManager] Загрузка завершена: '{task_name}'")
-        if self.active_downloads > 0: self.active_downloads -= 1
-        if task in self._workers: self._workers.pop(task, None)
-        pending_tasks = [t for t in self.tasks if t.status == DownloadTask.Status.PENDING]
-        if pending_tasks:
-            self.start_task(pending_tasks[0])
-        elif self.active_downloads == 0:
-            self.is_downloading_active = False
-            self.all_downloads_finished.emit()
-        self._update_summary()
+    def on_task_finished(self, task, worker=None):
+        if task not in self._workers or (worker is not None and self._workers[task] is not worker):
+            return
+        self._workers.pop(task)
+        self.active_downloads = len(self._workers)
+        task._retry_attempt = 0
+        self._schedule_queue_save()
+        if task.is_stop_requested() and not self.is_downloading_active:
+            self._update_summary()
+            return
+        self._advance_queue(cancelled=task.is_stop_requested())
 
-    def on_task_error(self, task, error_msg):
+    def _execute_scheduled_retry(self, task):
+        if task not in self._retry_timers:
+            return
+        self._cancel_retry_timer(task)
+        cancelled = task.is_stop_requested()
+        if task in self.tasks and cancelled:
+            task.set_status(DownloadTask.Status.STOPPED)
+            self._schedule_queue_save()
+        self._advance_queue(cancelled=cancelled)
+
+    def on_task_error(self, task, error_msg, worker=None):
+        if task not in self._workers or (worker is not None and self._workers[task] is not worker):
+            return
+        if task.is_stop_requested():
+            if getattr(task, 'recording_failed', False) and not task.is_removed:
+                task.set_error(StreamResolverHelper.format_user_friendly_error(str(error_msg), self.translator))
+            else:
+                task.set_status(DownloadTask.Status.STOPPED)
+            self.on_task_finished(task, worker)
+            return
         task_name = self._task_display_name(task)
-        logger.error(f"[DownloadManager] Ошибка загрузки задачи '{task_name}': {error_msg}")
-        friendly_err = StreamResolverHelper.format_user_friendly_error(str(error_msg), self.translator)
+        err_str = str(error_msg)
+        max_retries = min(5, max(0, int(self.settings.value('auto_retry_count', 2, type=int) or 0)))
+        attempt = int(getattr(task, '_retry_attempt', 0) or 0)
+
+        if (
+            not getattr(task, 'is_removed', False)
+            and attempt < max_retries
+            and is_retryable_download_error(err_str)
+        ):
+            next_attempt = attempt + 1
+            delay_sec = min(5 * (3 ** attempt), 60)
+            task._retry_attempt = next_attempt
+            self._workers.pop(task)
+            self.active_downloads = len(self._workers)
+
+            status_tpl = self.translator.translate(
+                'auto_retry_status',
+                'Сбой сети. Авто-повтор {attempt}/{max_retries} через {delay} с...'
+            )
+            status_msg = status_tpl.format(attempt=next_attempt, max_retries=max_retries, delay=delay_sec)
+            logger.warning(f"[DownloadManager] '{task_name}': {err_str}. {status_msg}")
+            self._cancel_retry_timer(task)
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.setInterval(delay_sec * 1000)
+            timer.timeout.connect(lambda t=task: self._execute_scheduled_retry(t))
+            self._retry_timers[task] = timer
+            timer.start()
+            task.set_status(DownloadTask.Status.PENDING)
+            task.update_progress(0, status_msg)
+            self._schedule_queue_save()
+            self._advance_queue()
+            return
+
+        logger.error(f"[DownloadManager] Ошибка загрузки задачи '{task_name}': {err_str}")
+        friendly_err = StreamResolverHelper.format_user_friendly_error(err_str, self.translator)
         task.set_error(friendly_err)
         self.on_task_finished(task)
 
     def stop_all(self):
-        if not self.is_downloading_active and self.active_downloads == 0: return
+        had_retries = bool(self._retry_timers)
+        for t in list(self._retry_timers.keys()):
+            self._cancel_retry_timer(t)
+        if not self.is_downloading_active and self.active_downloads == 0 and not had_retries:
+            self._schedule_queue_save()
+            return
         for task in self.tasks:
             if task.status in (DownloadTask.Status.FETCHING_INFO, DownloadTask.Status.DOWNLOADING,
                                DownloadTask.Status.PENDING, DownloadTask.Status.PROCESSING):
                 task.request_stop()
+                if task.status in (DownloadTask.Status.PENDING, DownloadTask.Status.FETCHING_INFO):
+                    task.set_status(DownloadTask.Status.STOPPED)
                 sniffer = self._sniffer_workers.pop(task, None)
                 if sniffer: sniffer.cancel()
                 worker = self._workers.get(task)
                 if worker: worker.cancel()
         self.status_updated.emit(self.translator.translate('stopping_downloads'))
         self.is_downloading_active = False
+        self.queue_stopped.emit()
+        self._schedule_queue_save()
         self._update_summary()
 
     def remove_task(self, task):
+        was_waiting = task in self._retry_timers or task.status == DownloadTask.Status.FETCHING_INFO
+        self._cancel_retry_timer(task)
         if task in self.tasks:
-            task.request_stop()
+            task.request_stop(is_removed=True)
             sniffer = self._sniffer_workers.pop(task, None)
             if sniffer: sniffer.cancel()
             worker = self._workers.get(task)
@@ -1797,7 +2039,10 @@ class DownloadManager(QObject):
                 self.tasks.remove(task)
             except ValueError:
                 pass
+            self._schedule_queue_save()
             self._update_summary()
+            if was_waiting and self.is_downloading_active:
+                self._advance_queue(cancelled=True)
 
     def reorder_task(self, from_idx: int, to_idx: int) -> bool:
         """Перемещает задачу внутри очереди (для приоритетов и Drag & Drop)."""
@@ -1807,6 +2052,7 @@ class DownloadManager(QObject):
         task = self.tasks.pop(from_idx)
         self.tasks.insert(to_idx, task)
         self.tasks_reordered.emit()
+        self._schedule_queue_save()
         self._update_summary()
         return True
 
@@ -1834,14 +2080,19 @@ class DownloadManager(QObject):
 
     def start_or_retry_task(self, task):
         if task.status in (DownloadTask.Status.ERROR, DownloadTask.Status.STOPPED, DownloadTask.Status.PENDING, DownloadTask.Status.COMPLETED):
+            self._cancel_retry_timer(task)
+            task._retry_attempt = 0
+            if hasattr(task, '_stop_event'):
+                task._stop_event.clear()
             task.set_status(DownloadTask.Status.PENDING)
             task.progress = 0
             task.progress_text = ""
             task.error_message = ""
+            self._schedule_queue_save()
             if not self.is_downloading_active:
                 self.start_all()
             else:
-                self.start_task(task)
+                self._advance_queue()
 
     def get_completed_tasks(self):
         return [t for t in self.tasks if
@@ -1864,20 +2115,6 @@ class DownloadManager(QObject):
         'twitch.tv', 'youtube.com', 'youtu.be', 'kick.com',
         'rutube.ru', 'vk.com', 'tiktok.com', 'instagram.com',
     )
-
-    @staticmethod
-    def _format_height_label(height: int) -> str:
-        if height >= 2160:
-            return f"{height}p (4K)"
-        if height >= 1440:
-            return f"{height}p (2K)"
-        if height >= 1080:
-            return f"{height}p (Full HD)"
-        if height >= 720:
-            return f"{height}p (HD)"
-        if height >= 480 or height >= 360:
-            return f"{height}p (SD)"
-        return f"{height}p"
 
     def get_eligible_quality_tasks(self) -> list:
         """Возвращает еще не скачанные задачи очереди (PENDING, FETCHING_INFO, STOPPED, ERROR)."""
@@ -1947,7 +2184,7 @@ class DownloadManager(QObject):
             items.append({
                 'key': f"{h}p",
                 'badge': f"{h}p",
-                'label': self._format_height_label(h),
+                'label': format_height_label(h),
                 'height': h,
                 'is_audio': False,
                 'is_best': False,
@@ -2234,8 +2471,11 @@ class DownloadManager(QObject):
             self._update_summary()
 
     def _add_single_resolved_episode(self, resolved_data: dict, meta: dict, selected_v, selected_q, is_from_bot: bool):
-        direct_url = resolved_data.get('direct_url')
-        if not direct_url:
+        direct_url = resolved_data.get('direct_url') if isinstance(resolved_data, dict) else None
+        if not isinstance(direct_url, str) or not direct_url.strip():
+            return
+        direct_url = direct_url.strip()
+        if self._has_active_url(direct_url):
             return
         ep = resolved_data.get('ep', {})
         q_badge = resolved_data.get('q_badge', '')
@@ -2265,7 +2505,8 @@ class DownloadManager(QObject):
         if task.thumbnail_url:
             self.queue_thumbnail_load(task.thumbnail_url, task)
         self._query_direct_stream_size(task)
-        if is_from_bot or self.settings.value('auto_start_downloads', False, type=bool):
+        self._schedule_queue_save()
+        if self.is_downloading_active or is_from_bot or self.settings.value('auto_start_downloads', False, type=bool):
             self.start_task(task)
 
     def _start_custom_extractor_from_bot(self, meta, extractor, selected_v, selected_q, selected_targets):
@@ -2335,8 +2576,14 @@ class DownloadManager(QObject):
         if results:
             new_tasks = []
             for res in results:
-                task = DownloadTask(res['url'])
-                task.custom_title = res['title']
+                if not isinstance(res, dict) or not isinstance(res.get('url'), str):
+                    continue
+                link = res['url'].strip()
+                if not link or self._has_active_url(link):
+                    continue
+                task = DownloadTask(link)
+                task.custom_title = res.get('title') or res.get('episode_name') or 'Video'
+                task.title = task.custom_title
                 if res.get('quality'):
                     task.custom_quality = res['quality']
                     task.quality_badge = res['quality']
@@ -2349,9 +2596,9 @@ class DownloadManager(QObject):
                 if task.thumbnail_url:
                     self.queue_thumbnail_load(task.thumbnail_url, task)
                 new_tasks.append(task)
-            if self.settings.value('auto_start_downloads', False, type=bool):
-                for t in new_tasks:
-                    self.start_task(t)
+            self._schedule_queue_save()
+            if new_tasks and self.settings.value('auto_start_downloads', False, type=bool):
+                self.start_all()
         else:
             task = DownloadTask(url)
             task.set_error("Видео не включено или браузер закрыт.")
@@ -2533,8 +2780,10 @@ class DownloadManager(QObject):
             if meta.get('poster_url'):
                 task.thumbnail_url = meta['poster_url']
             task.thumbnail_load_requested.connect(self.queue_thumbnail_load)
+            task.set_status(DownloadTask.Status.PENDING)
             self.tasks.append(task)
             self.task_added.emit(task)
+            self._schedule_queue_save()
             self._query_direct_stream_size(task)
             if task.thumbnail_url:
                 self.queue_thumbnail_load(task.thumbnail_url, task)
@@ -2608,9 +2857,15 @@ class DownloadManager(QObject):
             poster = getattr(self, '_current_kinopub_poster', None)
             new_tasks = []
             for res in results:
-                task = DownloadTask(res['url'])
+                if not isinstance(res, dict) or not isinstance(res.get('url'), str):
+                    continue
+                link = res['url'].strip()
+                if not link or self._has_active_url(link):
+                    continue
+                task = DownloadTask(link)
                 task.is_from_bot = is_from_bot
-                task.custom_title = res['title']
+                task.custom_title = res.get('title') or res.get('episode_name') or 'Video'
+                task.title = task.custom_title
                 if res.get('series_name'):
                     task.series_name = res['series_name']
                 if res.get('season_name'):
@@ -2629,6 +2884,7 @@ class DownloadManager(QObject):
                 if poster:
                     task.thumbnail_url = poster
                 task.thumbnail_load_requested.connect(self.queue_thumbnail_load)
+                task.set_status(DownloadTask.Status.PENDING)
                 self.tasks.append(task)
                 self.task_added.emit(task)
                 self._query_direct_stream_size(task)
@@ -2637,15 +2893,13 @@ class DownloadManager(QObject):
                 new_tasks.append(task)
                 logger.info(f"[KinoPub] Добавлена серия в очередь: '{task.custom_title}' [{task.quality_badge}]")
 
-            if is_from_bot or self.settings.value('auto_start_downloads', False, type=bool):
-                self.is_downloading_active = True
-                self.download_started.emit()
-                self.status_updated.emit(f"Добавлено серий: {len(results)}. Запуск загрузки...")
-                for t in new_tasks:
-                    logger.info(f"[KinoPub] Запуск загрузки для: '{t.custom_title}'")
-                    self.start_task(t)
-            else:
-                self.status_updated.emit(f"Добавлено серий: {len(results)}. Готово к загрузке.")
+            self._schedule_queue_save()
+            self.status_updated.emit(self.translator.translate('episodes_added').format(count=len(new_tasks)))
+            if new_tasks:
+                if self.is_downloading_active:
+                    self._advance_queue()
+                elif is_from_bot or self.settings.value('auto_start_downloads', False, type=bool):
+                    self.start_all()
         else:
             logger.warning("[KinoPub] Список серий пуст, ни одна ссылка не была получена.")
             self.status_updated.emit("Не удалось получить ссылки на серии.")

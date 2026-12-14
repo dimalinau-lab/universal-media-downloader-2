@@ -12,6 +12,8 @@ from qfluentwidgets import (TransparentToolButton, FluentIcon, Slider,
                             PushButton, PrimaryPushButton, LineEdit, BodyLabel,
                             ComboBox, StrongBodyLabel, CaptionLabel, SwitchButton, SearchLineEdit,
                             Theme, isDarkTheme)
+from .translation import Translator
+from .media_output import MediaWorker, video_height
 from .path_manager import get_data_dir, get_downloads_dir
 
 QMediaPlayer = None
@@ -94,31 +96,12 @@ def filter_and_sort_file_entries(
     return filtered
 
 
-class CutSignals(QObject):
-    finished = pyqtSignal(str)
-    error = pyqtSignal(str)
-
-
-class CutWorker(QRunnable):
-    def __init__(self, cmd, out_path):
-        super().__init__()
-        self.cmd = cmd
-        self.out_path = out_path
-        self.signals = CutSignals()
-
-    def run(self):
-        try:
-            flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-            res = subprocess.run(self.cmd, capture_output=True, text=True, creationflags=flags, encoding='utf-8', errors='replace')
-            if res.returncode == 0 or (os.path.exists(self.out_path) and os.path.getsize(self.out_path) > 1024):
-                self.signals.finished.emit(self.out_path)
-            else:
-                self.signals.error.emit(res.stderr or "FFmpeg execution failed")
-        except Exception as e:
-            self.signals.error.emit(str(e))
+class CutWorker(MediaWorker):
+    """Video compression, trimming and GIF export."""
 
 
 class ThumbSignals(QObject):
+    height_ready = pyqtSignal(int)
     loaded = pyqtSignal(QImage)
     error = pyqtSignal(str)
 
@@ -132,6 +115,9 @@ class LocalThumbWorker(QRunnable):
 
     def run(self):
         try:
+            height = video_height(self.filepath, self.ffmpeg_path)
+            if height:
+                self.signals.height_ready.emit(height)
             cache_dir = os.path.join(get_data_dir(), 'thumbs_cache')
             os.makedirs(cache_dir, exist_ok=True)
             mtime = os.path.getmtime(self.filepath) if os.path.exists(self.filepath) else 0
@@ -335,17 +321,17 @@ class LocalFileItemWidget(QWidget):
         act_open_ext.triggered.connect(self.open_file_external)
         act_info = QAction(self.translator.translate('mediainfo_menu', 'Свойства медиафайла (FFprobe)...'), self)
         act_info.triggered.connect(self.show_media_info)
-        act_cut = QAction("Обрезать / Создать GIF...", self)
+        act_cut = QAction(self.translator.translate('file_trim_menu'), self)
         act_cut.triggered.connect(self.cut_file)
-        act_compress = QAction("Сжать видео (Telegram / Discord)...", self)
+        act_compress = QAction(self.translator.translate('file_compress_menu'), self)
         act_compress.triggered.connect(self.compress_file)
         act_extract = QAction(self.translator.translate('extract_audio_menu', 'Извлечь / конвертировать аудио...'), self)
         act_extract.triggered.connect(self.extract_audio)
-        act_folder = QAction("Показать в папке", self)
+        act_folder = QAction(self.translator.translate('show_in_folder'), self)
         act_folder.triggered.connect(self.open_folder)
         act_rename = QAction(self.translator.translate('rename_file_menu', 'Переименовать...'), self)
         act_rename.triggered.connect(self.rename_file)
-        act_del = QAction("Удалить файл", self)
+        act_del = QAction(self.translator.translate('file_delete'), self)
         act_del.triggered.connect(self.delete_file)
 
         menu.addAction(act_preview)
@@ -399,7 +385,7 @@ class LocalFileItemWidget(QWidget):
         if not ffprobe_path and hasattr(parent_win, 'ffmpeg_path') and parent_win.ffmpeg_path:
             ffprobe_path = os.path.join(os.path.dirname(parent_win.ffmpeg_path), 'ffprobe.exe' if os.name == 'nt' else 'ffprobe')
         if not ffprobe_path or not os.path.exists(ffprobe_path):
-            QMessageBox.warning(self, "Ошибка", "FFprobe не найден в системе.")
+            QMessageBox.warning(self, self.translator.translate('error'), self.translator.translate('file_probe_missing'))
             return
         from .media_info_dialog import MediaInfoDialog
         dialog = MediaInfoDialog(self.filepath, ffprobe_path, self.translator, self)
@@ -426,6 +412,7 @@ class LocalFileItemWidget(QWidget):
             return
         ffmpeg_path = self.parent_tab.parent_window.ffmpeg_path
         worker = LocalThumbWorker(self.filepath, ffmpeg_path)
+        worker.signals.height_ready.connect(self.set_video_height)
         worker.signals.loaded.connect(self.set_thumbnail)
         pool = getattr(self.parent_tab, '_thumb_pool', None) or self.parent_tab.parent_window.thread_pool
         pool.start(worker)
@@ -487,26 +474,12 @@ class LocalFileItemWidget(QWidget):
         self.badge_quality.setText(clean_text)
         self.badge_quality.show()
 
+    def set_video_height(self, height):
+        self.set_quality_badge(f"{height}p")
+
     def set_thumbnail(self, image_or_pixmap):
         if isinstance(image_or_pixmap, QImage):
             pixmap = QPixmap.fromImage(image_or_pixmap)
-            h = image_or_pixmap.height()
-            w = image_or_pixmap.width()
-            eff_h = min(h, w) if (w > h and h > 0) else max(h, w)
-            if eff_h >= 2000:
-                self.set_quality_badge("2160p (4K)")
-            elif eff_h >= 1350:
-                self.set_quality_badge("1440p (2K)")
-            elif eff_h >= 950:
-                self.set_quality_badge("1080p")
-            elif eff_h >= 650:
-                self.set_quality_badge("720p")
-            elif eff_h >= 430:
-                self.set_quality_badge("480p")
-            elif eff_h >= 300:
-                self.set_quality_badge("360p")
-            elif eff_h > 0:
-                self.set_quality_badge(f"{eff_h}p")
         elif isinstance(image_or_pixmap, QPixmap):
             pixmap = image_or_pixmap
         else:
@@ -587,14 +560,14 @@ class LocalFileItemWidget(QWidget):
 
     def delete_file(self):
         filename = os.path.basename(self.filepath)
-        reply = QMessageBox.question(self, 'Удаление файла', f'Вы уверены, что хотите удалить файл:\n{filename}?',
+        reply = QMessageBox.question(self, self.translator.translate('file_delete_title'), self.translator.translate('file_delete_question').format(filename=filename),
                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply == QMessageBox.StandardButton.Yes:
             try:
                 os.remove(self.filepath)
                 self.parent_tab.load_files(force=True)
             except Exception as e:
-                QMessageBox.warning(self, 'Ошибка', f'Не удалось удалить файл:\n{str(e)}')
+                QMessageBox.warning(self, self.translator.translate('error'), self.translator.translate('file_delete_error').format(error=str(e)))
 
 
 class VideoPreviewDialog(QDialog):
@@ -607,7 +580,7 @@ class VideoPreviewDialog(QDialog):
         _ensure_multimedia()
         self.filepath = filepath
         self.ffmpeg_path = ffmpeg_path
-        self.translator = translator
+        self.translator = translator or Translator()
         self.is_muted = False
         self.last_volume = 70
         self.initUI()
@@ -615,7 +588,7 @@ class VideoPreviewDialog(QDialog):
 
     def initUI(self):
         filename = os.path.basename(self.filepath)
-        self.setWindowTitle(f"Быстрый просмотр: {filename}")
+        self.setWindowTitle(self.translator.translate('file_preview_title').format(filename=filename))
         self.setMinimumSize(820, 560)
         self.resize(880, 580)
         self.setStyleSheet("""
@@ -648,19 +621,19 @@ class VideoPreviewDialog(QDialog):
         controls_layout = QHBoxLayout()
         controls_layout.setSpacing(10)
 
-        self.btn_play = PrimaryPushButton(FluentIcon.PLAY, "Пауза")
+        self.btn_play = PrimaryPushButton(FluentIcon.PLAY, self.translator.translate('file_pause'))
         self.btn_play.setFixedHeight(34)
         self.btn_play.clicked.connect(self.toggle_play)
         controls_layout.addWidget(self.btn_play)
 
         self.btn_rewind = TransparentToolButton(FluentIcon.LEFT_ARROW)
-        self.btn_rewind.setToolTip("Назад на 5 секунд (Стрелка влево)")
+        self.btn_rewind.setToolTip(self.translator.translate('file_rewind'))
         self.btn_rewind.setFixedSize(34, 34)
         self.btn_rewind.clicked.connect(lambda: self.seek_relative(-5000))
         controls_layout.addWidget(self.btn_rewind)
 
         self.btn_forward = TransparentToolButton(FluentIcon.RIGHT_ARROW)
-        self.btn_forward.setToolTip("Вперед на 5 секунд (Стрелка вправо)")
+        self.btn_forward.setToolTip(self.translator.translate('file_forward'))
         self.btn_forward.setFixedSize(34, 34)
         self.btn_forward.clicked.connect(lambda: self.seek_relative(5000))
         controls_layout.addWidget(self.btn_forward)
@@ -699,7 +672,7 @@ class VideoPreviewDialog(QDialog):
 
         # Полноэкранный режим
         self.btn_fs = TransparentToolButton(FluentIcon.ZOOM)
-        self.btn_fs.setToolTip("Полноэкранный режим (F / Esc)")
+        self.btn_fs.setToolTip(self.translator.translate('file_fullscreen'))
         self.btn_fs.setFixedSize(34, 34)
         self.btn_fs.clicked.connect(self.toggle_fullscreen)
         controls_layout.addWidget(self.btn_fs)
@@ -710,18 +683,18 @@ class VideoPreviewDialog(QDialog):
         tools_layout = QHBoxLayout()
         tools_layout.setSpacing(10)
 
-        self.btn_ext_player = PushButton(FluentIcon.SHARE, "В системном плеере")
+        self.btn_ext_player = PushButton(FluentIcon.SHARE, self.translator.translate('file_external'))
         self.btn_ext_player.clicked.connect(self.open_external)
         tools_layout.addWidget(self.btn_ext_player)
 
         if self.ffmpeg_path:
-            self.btn_cut = PushButton(FluentIcon.CUT, "Обрезать / GIF...")
+            self.btn_cut = PushButton(FluentIcon.CUT, self.translator.translate('file_cut_short'))
             self.btn_cut.clicked.connect(self.open_cut)
             tools_layout.addWidget(self.btn_cut)
 
         tools_layout.addStretch()
 
-        self.btn_close = PushButton("Закрыть")
+        self.btn_close = PushButton(self.translator.translate('close'))
         self.btn_close.clicked.connect(self.close)
         tools_layout.addWidget(self.btn_close)
 
@@ -744,10 +717,10 @@ class VideoPreviewDialog(QDialog):
 
     def playback_state_changed(self, state):
         if state == QMediaPlayer.PlaybackState.PlayingState:
-            self.btn_play.setText("Пауза")
+            self.btn_play.setText(self.translator.translate('file_pause'))
             self.btn_play.setIcon(FluentIcon.PAUSE)
         else:
-            self.btn_play.setText("Играть")
+            self.btn_play.setText(self.translator.translate('file_play'))
             self.btn_play.setIcon(FluentIcon.PLAY)
 
     def toggle_play(self):
@@ -855,8 +828,8 @@ class VideoCompressDialog(QDialog):
         super().__init__(parent)
         self.filepath = filepath
         self.ffmpeg_path = ffmpeg_path
-        self.translator = translator
-        self.setWindowTitle("Сжатие видео для мессенджеров")
+        self.translator = translator or Translator()
+        self.setWindowTitle(self.translator.translate('file_compression'))
         self.setMinimumWidth(440)
         self.initUI()
 
@@ -872,34 +845,34 @@ class VideoCompressDialog(QDialog):
         title.setWordWrap(True)
         layout.addWidget(title)
 
-        curr_size = CaptionLabel(f"Текущий размер файла: {file_size_mb:.1f} МБ")
+        curr_size = CaptionLabel(self.translator.translate('file_size_now').format(file_size_mb=file_size_mb))
         curr_size.setStyleSheet("color: #29b6f6; font-weight: bold;")
         layout.addWidget(curr_size)
 
-        lbl_mode = BodyLabel("Выберите профиль сжатия:")
+        lbl_mode = BodyLabel(self.translator.translate('file_preset'))
         layout.addWidget(lbl_mode)
 
         self.combo_preset = ComboBox()
-        self.combo_preset.addItem("Для Discord / Telegram (< 25 МБ)", userData="telegram_25")
-        self.combo_preset.addItem("Средний размер (< 50 МБ)", userData="medium_50")
-        self.combo_preset.addItem("Сбалансированное качество (CRF 28, 720p)", userData="crf_28")
-        self.combo_preset.addItem("Максимальное сжатие (CRF 34, 480p)", userData="crf_34")
+        self.combo_preset.addItem(self.translator.translate('file_preset_chat'), userData="telegram_25")
+        self.combo_preset.addItem(self.translator.translate('file_preset_medium'), userData="medium_50")
+        self.combo_preset.addItem(self.translator.translate('file_preset_balanced'), userData="crf_28")
+        self.combo_preset.addItem(self.translator.translate('file_preset_max'), userData="crf_34")
         layout.addWidget(self.combo_preset)
 
         norm_box = QHBoxLayout()
-        lbl_norm = BodyLabel("Нормализовать звук (EBU R128):")
+        lbl_norm = BodyLabel(self.translator.translate('file_normalize'))
         self.switch_norm = SwitchButton()
-        self.switch_norm.setOnText("Вкл")
-        self.switch_norm.setOffText("Выкл")
+        self.switch_norm.setOnText(self.translator.translate('on'))
+        self.switch_norm.setOffText(self.translator.translate('off'))
         norm_box.addWidget(lbl_norm)
         norm_box.addStretch()
         norm_box.addWidget(self.switch_norm)
         layout.addLayout(norm_box)
 
         btn_box = QHBoxLayout()
-        self.btn_compress = PrimaryPushButton(FluentIcon.SAVE, "Сжать видео")
+        self.btn_compress = PrimaryPushButton(FluentIcon.SAVE, self.translator.translate('compress_video'))
         self.btn_compress.clicked.connect(self.process_compress)
-        self.btn_cancel = PushButton("Отмена")
+        self.btn_cancel = PushButton(self.translator.translate('cancel_action'))
         self.btn_cancel.clicked.connect(self.reject)
 
         btn_box.addStretch()
@@ -931,8 +904,7 @@ class VideoCompressDialog(QDialog):
         cmd = [
             self.ffmpeg_path, '-y',
             '-fflags', '+genpts+discardcorrupt',
-            '-err_detect', 'ignore_err',
-            '-max_error_rate', '1.0',
+            '-xerror',
             '-i', self.filepath,
             '-vf', vf,
             '-c:v', 'libx264',
@@ -946,7 +918,7 @@ class VideoCompressDialog(QDialog):
             cmd.extend(['-af', 'loudnorm=I=-16:TP=-1.5:LRA=11'])
         cmd.extend(['-movflags', '+faststart', out_path])
 
-        self.btn_compress.setText("Сжимаем (в фоне)...")
+        self.btn_compress.setText(self.translator.translate('file_compressing'))
         self.btn_compress.setEnabled(False)
         self.btn_cancel.setEnabled(False)
         self.combo_preset.setEnabled(False)
@@ -959,14 +931,14 @@ class VideoCompressDialog(QDialog):
     def _on_finished(self, out_path):
         new_size_mb = os.path.getsize(out_path) / (1024 * 1024) if os.path.exists(out_path) else 0
         QMessageBox.information(
-            self, "Успех",
-            f"Видео успешно сжато!\nНовый размер: {new_size_mb:.1f} МБ\nФайл:\n{os.path.basename(out_path)}"
+            self, self.translator.translate('success'),
+            self.translator.translate('file_compressed').format(new_size_mb=new_size_mb, filename=os.path.basename(out_path))
         )
         self.accept()
 
     def _on_error(self, err):
-        QMessageBox.critical(self, "Ошибка сжатия", f"Сбой FFmpeg:\n{err}")
-        self.btn_compress.setText("Сжать видео")
+        QMessageBox.critical(self, self.translator.translate('file_compression_error'), self.translator.translate('file_ffmpeg_error').format(err=err))
+        self.btn_compress.setText(self.translator.translate('compress_video'))
         self.btn_compress.setEnabled(True)
         self.btn_cancel.setEnabled(True)
         self.combo_preset.setEnabled(True)
@@ -978,11 +950,12 @@ class VideoCutterDialog(QDialog):
         _ensure_multimedia()
         self.filepath = filepath
         self.ffmpeg_path = ffmpeg_path
+        self.translator = getattr(parent, "translator", None) or Translator()
         self.initUI()
         self.init_player()
 
     def initUI(self):
-        self.setWindowTitle("Визуальная обрезка видео")
+        self.setWindowTitle(self.translator.translate('file_cut_title'))
         self.setMinimumSize(760, 500)
 
         layout = QVBoxLayout(self)
@@ -1002,13 +975,13 @@ class VideoCutterDialog(QDialog):
         layout.addWidget(self.slider)
 
         controls_layout = QHBoxLayout()
-        self.btn_play = PushButton(FluentIcon.PLAY, "Play")
+        self.btn_play = PushButton(FluentIcon.PLAY, self.translator.translate('file_play'))
         self.btn_play.setFixedHeight(32)
         self.btn_play.clicked.connect(self.toggle_play)
 
         self.btn_restart = TransparentToolButton(FluentIcon.ROTATE)
         self.btn_restart.setFixedSize(32, 32)
-        self.btn_restart.setToolTip("В начало (00:00:00)")
+        self.btn_restart.setToolTip(self.translator.translate('file_restart'))
         self.btn_restart.clicked.connect(self.rewind_to_start)
 
         self.lbl_time = BodyLabel("00:00:00 / 00:00:00")
@@ -1034,7 +1007,7 @@ class VideoCutterDialog(QDialog):
 
         times_layout = QHBoxLayout()
 
-        self.btn_set_start = PushButton(FluentIcon.LEFT_ARROW, "Начать отсюда")
+        self.btn_set_start = PushButton(FluentIcon.LEFT_ARROW, self.translator.translate('file_from'))
         self.btn_set_start.clicked.connect(self.set_start_time)
 
         self.start_input = LineEdit()
@@ -1042,7 +1015,7 @@ class VideoCutterDialog(QDialog):
         self.start_input.setFixedWidth(110)
         self.start_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
-        self.btn_set_end = PushButton(FluentIcon.RIGHT_ARROW, "Закончить здесь")
+        self.btn_set_end = PushButton(FluentIcon.RIGHT_ARROW, self.translator.translate('file_to'))
         self.btn_set_end.clicked.connect(self.set_end_time)
 
         self.end_input = LineEdit()
@@ -1059,13 +1032,13 @@ class VideoCutterDialog(QDialog):
 
         btn_layout = QHBoxLayout()
 
-        self.btn_gif = PushButton(FluentIcon.PHOTO, "Создать GIF")
+        self.btn_gif = PushButton(FluentIcon.PHOTO, self.translator.translate('file_gif'))
         self.btn_gif.clicked.connect(self.process_gif)
 
-        self.btn_cut = PrimaryPushButton(FluentIcon.CUT, "Обрезать и сохранить")
+        self.btn_cut = PrimaryPushButton(FluentIcon.CUT, self.translator.translate('file_trim_save'))
         self.btn_cut.clicked.connect(self.process_cut)
 
-        self.btn_cancel = PushButton("Отмена")
+        self.btn_cancel = PushButton(self.translator.translate('cancel_action'))
         self.btn_cancel.clicked.connect(self.reject)
 
         btn_layout.addStretch()
@@ -1099,10 +1072,10 @@ class VideoCutterDialog(QDialog):
     def _on_playback_state_changed(self, state):
         if state == QMediaPlayer.PlaybackState.PlayingState:
             self.btn_play.setIcon(FluentIcon.PAUSE)
-            self.btn_play.setText("Пауза")
+            self.btn_play.setText(self.translator.translate('file_pause'))
         else:
             self.btn_play.setIcon(FluentIcon.PLAY)
-            self.btn_play.setText("Play")
+            self.btn_play.setText(self.translator.translate('file_play'))
 
     def set_volume(self, value):
         volume = value / 100.0
@@ -1193,7 +1166,7 @@ class VideoCutterDialog(QDialog):
         end_time = self.end_input.text().strip()
 
         if start_time == end_time:
-            QMessageBox.warning(self, "Предупреждение", "Время начала и окончания совпадают. Пожалуйста, укажите отрезок для обрезки видео.")
+            QMessageBox.warning(self, self.translator.translate('warning'), self.translator.translate('file_trim_range'))
             return
 
         base, ext = os.path.splitext(self.filepath)
@@ -1202,8 +1175,7 @@ class VideoCutterDialog(QDialog):
         cmd = [
             self.ffmpeg_path, '-y',
             '-fflags', '+genpts+discardcorrupt',
-            '-err_detect', 'ignore_err',
-            '-max_error_rate', '1.0',
+            '-xerror',
             '-ss', start_time,
             '-to', end_time,
             '-i', self.filepath,
@@ -1218,7 +1190,7 @@ class VideoCutterDialog(QDialog):
             out_path
         ]
 
-        self.btn_cut.setText("Режем (в фоне)...")
+        self.btn_cut.setText(self.translator.translate('file_trimming'))
         self.btn_cut.setEnabled(False)
         self.btn_gif.setEnabled(False)
         self.btn_cancel.setEnabled(False)
@@ -1231,7 +1203,7 @@ class VideoCutterDialog(QDialog):
         QThreadPool.globalInstance().start(worker)
 
     def _on_cut_finished(self, out_path):
-        QMessageBox.information(self, "Успех", f"Видео обрезано и сохранено!\nФайл:\n{os.path.basename(out_path)}")
+        QMessageBox.information(self, self.translator.translate('success'), self.translator.translate('file_trimmed').format(filename=os.path.basename(out_path)))
         self.media_player.setSource(QUrl())
         self.accept()
 
@@ -1241,7 +1213,7 @@ class VideoCutterDialog(QDialog):
         end_time = self.end_input.text().strip()
 
         if start_time == end_time:
-            QMessageBox.warning(self, "Предупреждение", "Время начала и окончания совпадают. Пожалуйста, укажите отрезок для создания GIF.")
+            QMessageBox.warning(self, self.translator.translate('warning'), self.translator.translate('file_gif_range'))
             return
 
         base, _ = os.path.splitext(self.filepath)
@@ -1256,7 +1228,7 @@ class VideoCutterDialog(QDialog):
             out_path
         ]
 
-        self.btn_gif.setText("Создаем GIF...")
+        self.btn_gif.setText(self.translator.translate('file_creating_gif'))
         self.btn_gif.setEnabled(False)
         self.btn_cut.setEnabled(False)
         self.btn_cancel.setEnabled(False)
@@ -1269,19 +1241,19 @@ class VideoCutterDialog(QDialog):
         QThreadPool.globalInstance().start(worker)
 
     def _on_gif_finished(self, out_path):
-        QMessageBox.information(self, "Успех", f"GIF успешно создан и сохранен!\nФайл:\n{os.path.basename(out_path)}")
+        QMessageBox.information(self, self.translator.translate('success'), self.translator.translate('file_gif_saved').format(filename=os.path.basename(out_path)))
         self.media_player.setSource(QUrl())
         self.accept()
 
     def _on_cut_error(self, err_msg):
-        self.btn_cut.setText("Обрезать и сохранить")
+        self.btn_cut.setText(self.translator.translate('file_trim_save'))
         self.btn_cut.setEnabled(True)
-        self.btn_gif.setText("Создать GIF")
+        self.btn_gif.setText(self.translator.translate('file_gif'))
         self.btn_gif.setEnabled(True)
         self.btn_cancel.setEnabled(True)
         self.start_input.setEnabled(True)
         self.end_input.setEnabled(True)
-        QMessageBox.critical(self, "Ошибка обработки", f"Сбой FFmpeg при нарезке видео:\n{err_msg}")
+        QMessageBox.critical(self, self.translator.translate('file_processing_error'), self.translator.translate('file_cut_error').format(err_msg=err_msg))
 
     def closeEvent(self, event):
         self.media_player.setSource(QUrl())

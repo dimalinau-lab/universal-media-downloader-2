@@ -29,6 +29,27 @@ PYPI_YTDLP_URL = "https://pypi.org/pypi/yt-dlp/json"
 _SHA256_HEX_RE = re.compile(r'^[a-fA-F0-9]{64}$')
 
 
+def _is_within_directory(base_dir: str, target_path: str) -> bool:
+    """Проверяет, что target_path находится строго внутри base_dir (защита от Zip/Tar-Slip)."""
+    abs_base = os.path.abspath(base_dir)
+    abs_target = os.path.abspath(target_path)
+    try:
+        return os.path.commonpath([abs_base, abs_target]) == abs_base
+    except ValueError:
+        return False
+
+
+def _safe_extract_zip(zf: zipfile.ZipFile, target_dir: str, members: list[str] | None = None):
+    """Безопасно извлекает элементы zip-архива в target_dir, блокируя path traversal."""
+    names = members if members is not None else zf.namelist()
+    for name in names:
+        dest_path = os.path.join(target_dir, name)
+        if not _is_within_directory(target_dir, dest_path):
+            raise ValueError(f"Небезопасный путь в архиве (path traversal): {name}")
+    for name in names:
+        zf.extract(name, target_dir)
+
+
 def extract_asset_sha256(asset: dict | None, sha256_sums_text: str = "", filename: str = "") -> str:
     """Извлекает ожидаемый SHA-256 хэш из GitHub asset.digest или текста SHA256SUMS."""
     if isinstance(asset, dict):
@@ -182,7 +203,7 @@ def apply_portable_update(new_file_path: str) -> bool:
         if new_file_path.lower().endswith('.zip'):
             staging_dir = tempfile.mkdtemp(prefix="umd_update_")
             with zipfile.ZipFile(new_file_path, 'r') as zf:
-                zf.extractall(staging_dir)
+                _safe_extract_zip(zf, staging_dir)
             extracted_exes = []
             for root, _, files in os.walk(staging_dir):
                 for f in files:
@@ -242,18 +263,21 @@ def apply_portable_update(new_file_path: str) -> bool:
         return False
 
 
-def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
+def update_ytdlp_wheel(wheel_url: str, target_dir: str, expected_sha256: str = "") -> tuple[bool, str]:
     """
     Скачивает yt_dlp из GitHub Releases (tar.gz) или PyPI (.whl)
     и распаковывает модуль yt_dlp в изолированную директорию обновлений без pip.
     """
     import requests
     import tarfile
+    tmp_archive = ""
     try:
         os.makedirs(target_dir, exist_ok=True)
         fallback_tar_url = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.tar.gz"
+        used_fallback = False
         if not wheel_url:
             wheel_url = fallback_tar_url
+            used_fallback = True
 
         headers = {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)'}
         try:
@@ -262,6 +286,7 @@ def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
         except Exception:
             if wheel_url != fallback_tar_url:
                 wheel_url = fallback_tar_url
+                used_fallback = True
                 resp = requests.get(wheel_url, stream=True, timeout=40, headers=headers)
                 resp.raise_for_status()
             else:
@@ -275,6 +300,12 @@ def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
                 if chunk:
                     tf.write(chunk)
 
+        if expected_sha256 and not used_fallback:
+            ok_hash, hash_msg = verify_file_sha256(tmp_archive, expected_sha256)
+            if not ok_hash:
+                logger.error(f"Проверка SHA-256 архива yt-dlp провалена: {hash_msg}")
+                return False, f"Ошибка целостности пакета yt-dlp: {hash_msg}"
+
         if is_tar:
             with tarfile.open(tmp_archive, 'r:gz') as tf_obj:
                 for member in tf_obj.getmembers():
@@ -282,6 +313,8 @@ def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
                         idx = member.name.find('yt_dlp')
                         rel_path = member.name[idx:]
                         dest_file = os.path.join(target_dir, rel_path)
+                        if not _is_within_directory(target_dir, dest_file):
+                            raise ValueError(f"Небезопасный путь в tar-архиве: {member.name}")
                         if member.isdir():
                             os.makedirs(dest_file, exist_ok=True)
                         elif member.isfile():
@@ -292,14 +325,11 @@ def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
                                     f_out.write(f_in.read())
         else:
             with zipfile.ZipFile(tmp_archive, 'r') as zf:
-                for member in zf.namelist():
-                    if member.startswith('yt_dlp/') or member.startswith('yt_dlp\\'):
-                        zf.extract(member, target_dir)
-
-        try:
-            os.remove(tmp_archive)
-        except Exception:
-            pass
+                members = [
+                    m for m in zf.namelist()
+                    if m.startswith('yt_dlp/') or m.startswith('yt_dlp\\')
+                ]
+                _safe_extract_zip(zf, target_dir, members=members)
 
         if target_dir not in sys.path:
             sys.path.insert(0, target_dir)
@@ -312,6 +342,12 @@ def update_ytdlp_wheel(wheel_url: str, target_dir: str) -> tuple[bool, str]:
     except Exception as e:
         logger.error(f"Ошибка распаковки yt-dlp: {e}")
         return False, str(e)
+    finally:
+        if tmp_archive and os.path.exists(tmp_archive):
+            try:
+                os.remove(tmp_archive)
+            except OSError:
+                pass
 
 
 # ============================================================================
@@ -412,16 +448,19 @@ class CheckAllUpdatesWorker(QRunnable):
                 latest_ytdlp = pypi_data.get('info', {}).get('version', '')
                 if latest_ytdlp and current_ytdlp != 'unknown' and version.parse(latest_ytdlp) > version.parse(current_ytdlp):
                     wheel_url = None
+                    wheel_sha256 = ""
                     for url_info in pypi_data.get('urls', []):
                         fn = url_info.get('filename', '')
                         if fn.endswith('py3-none-any.whl') or url_info.get('packagetype') == 'bdist_wheel':
                             wheel_url = url_info.get('url')
+                            wheel_sha256 = str((url_info.get('digests') or {}).get('sha256') or '').strip()
                             break
 
                     ytdlp_update = {
                         'current_version': current_ytdlp,
                         'latest_version': latest_ytdlp,
-                        'wheel_url': wheel_url or "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.tar.gz"
+                        'wheel_url': wheel_url or "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.tar.gz",
+                        'wheel_sha256': wheel_sha256,
                     }
         except Exception as e:
             logger.warning(f"Ошибка проверки yt-dlp на PyPI: {e}")
@@ -484,8 +523,15 @@ class AppDownloadWorker(QRunnable):
                 ok, check_msg = verify_file_sha256(dest_path, self.expected_sha256)
                 if not ok:
                     logger.error(f"Проверка целостности обновления провалена: {check_msg}")
+                    try:
+                        if os.path.exists(dest_path):
+                            os.remove(dest_path)
+                    except OSError:
+                        pass
                     self.signals.completed.emit(False, f"Ошибка проверки целостности файла:\n{check_msg}")
                     return
+            else:
+                logger.warning("SHA-256 контрольная сумма недоступна для загруженного обновления; проверка целостности пропущена.")
 
             self.signals.progress.emit(total_size, total_size, 0)
             self.signals.completed.emit(True, dest_path)
@@ -496,14 +542,15 @@ class AppDownloadWorker(QRunnable):
 
 class YtDlpUpdateWorker(QRunnable):
     """Фоновое обновление pure-python ядра yt-dlp."""
-    def __init__(self, wheel_url: str):
+    def __init__(self, wheel_url: str, expected_sha256: str = ""):
         super().__init__()
         self.wheel_url = wheel_url
+        self.expected_sha256 = expected_sha256
         self.signals = DownloadSignals()
 
     def run(self):
         target_dir = get_updates_dir()
-        success, msg = update_ytdlp_wheel(self.wheel_url, target_dir)
+        success, msg = update_ytdlp_wheel(self.wheel_url, target_dir, expected_sha256=self.expected_sha256)
         self.signals.completed.emit(success, msg)
 
 
@@ -781,7 +828,10 @@ class ModernUpdateDialog(QDialog):
         self.progress_label.setText("Скачивание и распаковка пакета yt-dlp...")
         self.progress_bar.setRange(0, 0)  # Indeterminate
 
-        worker = YtDlpUpdateWorker(self.ytdlp_update['wheel_url'])
+        worker = YtDlpUpdateWorker(
+            self.ytdlp_update['wheel_url'],
+            expected_sha256=self.ytdlp_update.get('wheel_sha256', ''),
+        )
         worker.signals.completed.connect(self._on_ytdlp_completed)
         self.thread_pool.start(worker)
 

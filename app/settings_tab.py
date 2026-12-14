@@ -33,7 +33,7 @@ def export_app_backup(settings: QSettings, data_dir: str, zip_path: str) -> tupl
         with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
             zf.writestr('settings_backup.json', json.dumps(settings_dump, ensure_ascii=False, indent=2))
             if data_dir and os.path.isdir(data_dir):
-                for fname in ('history.json', 'archive.txt'):
+                for fname in ('history.json', 'archive.txt', 'queue.json'):
                     fpath = os.path.join(data_dir, fname)
                     if os.path.isfile(fpath):
                         zf.write(fpath, fname)
@@ -43,12 +43,22 @@ def export_app_backup(settings: QSettings, data_dir: str, zip_path: str) -> tupl
         return False, str(e)
 
 
-def import_app_backup(settings: QSettings, data_dir: str, zip_path: str) -> tuple[bool, int]:
-    """Импортирует настройки, историю и архив загрузок из ZIP-архива."""
+def import_app_backup(settings: QSettings, data_dir: str, zip_path: str, manager=None) -> tuple[bool, int]:
+    """В приложении добавляет задачи к живой очереди, при автономном импорте восстанавливает файл."""
     try:
         restored_keys = 0
         with zipfile.ZipFile(zip_path, 'r') as zf:
             names = set(zf.namelist())
+            entries = None
+            if 'queue.json' in names:
+                entries = json.loads(zf.read('queue.json'))
+                if not isinstance(entries, list) or not all(
+                    isinstance(item, dict) and isinstance(item.get('url'), str) and item['url'].strip()
+                    and item.get('status', 'pending') in ('pending', 'error', 'stopped')
+                    and isinstance(item.get('raw_file_size_bytes', 0), (int, float))
+                    for item in entries
+                ):
+                    raise ValueError('Invalid queue.json')
             if 'settings_backup.json' in names:
                 raw = zf.read('settings_backup.json').decode('utf-8')
                 data = json.loads(raw)
@@ -60,13 +70,20 @@ def import_app_backup(settings: QSettings, data_dir: str, zip_path: str) -> tupl
 
             if data_dir:
                 os.makedirs(data_dir, exist_ok=True)
-                for fname in ('history.json', 'archive.txt'):
+                files = ['history.json', 'archive.txt']
+                if manager is None:
+                    files.append('queue.json')
+                for fname in files:
                     if fname in names:
                         target = os.path.join(data_dir, fname)
                         tmp_target = f"{target}.tmp.{os.getpid()}"
                         with open(tmp_target, 'wb') as out_f:
                             out_f.write(zf.read(fname))
                         os.replace(tmp_target, target)
+            if entries is not None and manager is not None:
+                manager.restore_queue(entries)
+                if not manager.save_queue():
+                    raise OSError('Could not persist imported queue')
         return True, restored_keys
     except Exception as e:
         logger.error(f"Ошибка импорта резервной копии: {e}")
@@ -225,6 +242,7 @@ class SettingsTab(QWidget):
         self.translator = translator
         self.parent_window = parent
         self.settings = parent.settings
+        self._option_keys = []
         self.available_browsers = []
         self.detect_available_browsers()
         self.initUI()
@@ -342,9 +360,10 @@ class SettingsTab(QWidget):
         for card in self.accordion_sections.values():
             card.set_expanded(False)
 
-    def _apply_tooltip(self, widget, text: str):
-        if widget and text:
-            widget.setToolTip(text)
+    def _apply_tooltip(self, widget, key: str):
+        if widget and key:
+            widget.setProperty("tooltip_key", key)
+            widget.setToolTip(self.translator.translate(key))
             widget.installEventFilter(self.delayed_tooltip_filter)
 
     def create_download_storage_settings(self, layout):
@@ -369,7 +388,8 @@ class SettingsTab(QWidget):
         self.save_path_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         self.save_path_lbl.setStyleSheet("color: #005fb8;")
 
-        self.save_path_btn = PushButton("Изменить")
+        self.save_path_btn = PushButton(self.translator.translate("settings_change_path"))
+        self.save_path_btn.setProperty("text_key", "settings_change_path")
         self.save_path_btn.setIcon(FluentIcon.FOLDER)
 
         save_path_layout.addWidget(self.save_path_lbl_title)
@@ -378,10 +398,9 @@ class SettingsTab(QWidget):
         save_path_layout.addWidget(self.save_path_btn)
         v_layout.addLayout(save_path_layout)
 
-        tip_save = "Основная папка на компьютере, куда программа сохраняет скачанные медиафайлы и извлеченные дорожки."
-        self._apply_tooltip(self.save_path_lbl_title, tip_save)
-        self._apply_tooltip(self.save_path_lbl, tip_save)
-        self._apply_tooltip(self.save_path_btn, tip_save)
+        self._apply_tooltip(self.save_path_lbl_title, "settings_tip_save")
+        self._apply_tooltip(self.save_path_lbl, "settings_tip_save")
+        self._apply_tooltip(self.save_path_btn, "settings_tip_save")
 
         # Автоматический старт загрузки
         autostart_layout = QHBoxLayout()
@@ -389,16 +408,13 @@ class SettingsTab(QWidget):
         self.auto_start_label.setProperty("text_key", "auto_start_downloads")
         self.auto_start_label.setText(self.translator.translate("auto_start_downloads", "Автоматически начинать скачивание"))
         self.auto_start_checkbox = SwitchButton()
-        self.auto_start_checkbox.setOnText("Вкл")
-        self.auto_start_checkbox.setOffText("Выкл")
         autostart_layout.addWidget(self.auto_start_label)
         autostart_layout.addStretch()
         autostart_layout.addWidget(self.auto_start_checkbox)
         v_layout.addLayout(autostart_layout)
 
-        tip_autostart = "Если включено, скачивание начинается сразу при добавлении ссылки. Если выключено, ссылки добавляются в очередь в ожидание ручного запуска."
-        self._apply_tooltip(self.auto_start_label, tip_autostart)
-        self._apply_tooltip(self.auto_start_checkbox, tip_autostart)
+        self._apply_tooltip(self.auto_start_label, "settings_tip_autostart")
+        self._apply_tooltip(self.auto_start_checkbox, "settings_tip_autostart")
 
         # Ограничение скорости
         speed_layout = QHBoxLayout()
@@ -413,9 +429,8 @@ class SettingsTab(QWidget):
         speed_layout.addWidget(self.speed_combo)
         v_layout.addLayout(speed_layout)
 
-        tip_speed = "Ограничение скорости загрузки файлов."
-        self._apply_tooltip(self.speed_label, tip_speed)
-        self._apply_tooltip(self.speed_combo, tip_speed)
+        self._apply_tooltip(self.speed_label, "settings_tip_speed")
+        self._apply_tooltip(self.speed_combo, "settings_tip_speed")
 
         # Кастомная скорость (показывается при выборе "Своё значение...")
         self.custom_speed_widget = QWidget()
@@ -423,7 +438,8 @@ class SettingsTab(QWidget):
         custom_speed_layout.setContentsMargins(20, 0, 0, 0)
         custom_speed_layout.setSpacing(10)
 
-        custom_lbl = BodyLabel("Точное значение:")
+        custom_lbl = BodyLabel(self.translator.translate("settings_custom_speed"))
+        custom_lbl.setProperty("text_key", "settings_custom_speed")
         self.custom_speed_spin = DoubleSpinBox()
         self.custom_speed_spin.setRange(0.1, 9999.0)
         self.custom_speed_spin.setValue(10.0)
@@ -433,8 +449,8 @@ class SettingsTab(QWidget):
 
         self.custom_speed_unit = ComboBox()
         self.custom_speed_unit.setFixedWidth(90)
-        self.custom_speed_unit.addItem("МБ/с", userData="MB")
-        self.custom_speed_unit.addItem("КБ/с", userData="KB")
+        self._add_option(self.custom_speed_unit, "settings_mb_sec", "MB")
+        self._add_option(self.custom_speed_unit, "settings_kb_sec", "KB")
 
         custom_speed_layout.addWidget(custom_lbl)
         custom_speed_layout.addStretch()
@@ -456,9 +472,25 @@ class SettingsTab(QWidget):
         parallel_layout.addWidget(self.parallel_downloads_spin)
         v_layout.addLayout(parallel_layout)
 
-        tip_parallel = "Количество файлов, которые программа загружает одновременно (рекомендуется 2-4 для стабильной скорости)."
-        self._apply_tooltip(self.parallel_label, tip_parallel)
-        self._apply_tooltip(self.parallel_downloads_spin, tip_parallel)
+        self._apply_tooltip(self.parallel_label, "settings_tip_parallel")
+        self._apply_tooltip(self.parallel_downloads_spin, "settings_tip_parallel")
+
+        # Автоматический повтор при сбое сети
+        retry_layout = QHBoxLayout()
+        self.auto_retry_label = BodyLabel()
+        self.auto_retry_label.setProperty("text_key", "auto_retry_label")
+        self.auto_retry_label.setText(self.translator.translate("auto_retry_label", "Авто-повтор при сбое сети"))
+        self.auto_retry_spin = SpinBox()
+        self.auto_retry_spin.setRange(0, 5)
+        self.auto_retry_spin.setValue(2)
+        self.auto_retry_spin.setFixedWidth(140)
+        retry_layout.addWidget(self.auto_retry_label)
+        retry_layout.addStretch()
+        retry_layout.addWidget(self.auto_retry_spin)
+        v_layout.addLayout(retry_layout)
+
+        self._apply_tooltip(self.auto_retry_label, "auto_retry_tooltip")
+        self._apply_tooltip(self.auto_retry_spin, "auto_retry_tooltip")
 
         # Параллельные фрагменты HLS/DASH (yt-dlp)
         frag_layout = QHBoxLayout()
@@ -474,9 +506,8 @@ class SettingsTab(QWidget):
         frag_layout.addWidget(self.frag_spin)
         v_layout.addLayout(frag_layout)
 
-        tip_frags = "Количество параллельных потоков сборки сегментов для потоковых трансляций HLS/DASH (yt-dlp). Ускоряет загрузку видео."
-        self._apply_tooltip(self.frag_label, tip_frags)
-        self._apply_tooltip(self.frag_spin, tip_frags)
+        self._apply_tooltip(self.frag_label, "settings_tip_frags")
+        self._apply_tooltip(self.frag_spin, "settings_tip_frags")
 
         # Шаблон имени и структуры подпапок сохранения
         tpl_layout = QHBoxLayout()
@@ -485,25 +516,25 @@ class SettingsTab(QWidget):
         self.tpl_label.setText(self.translator.translate("filename_template_label", "Шаблон имени и папок"))
         self.filename_template_combo = ComboBox()
         self.filename_template_combo.setFixedWidth(290)
-        self.filename_template_combo.addItem("Стандартный ({title} [{quality}])", userData="{title} [{quality}]")
-        self.filename_template_combo.addItem("По платформам ({platform}/{title} [{quality}])", userData="{platform}/{title} [{quality}]")
-        self.filename_template_combo.addItem("Сериалы ({series}/{season}/{title} [{quality}])", userData="{series}/{season}/{title} [{quality}]")
-        self.filename_template_combo.addItem("По авторам ({uploader}/{title} [{quality}])", userData="{uploader}/{title} [{quality}]")
-        self.filename_template_combo.addItem("Свой шаблон...", userData="custom")
+        self._add_option(self.filename_template_combo, "settings_tpl_default", "{title} [{quality}]")
+        self._add_option(self.filename_template_combo, "settings_tpl_platform", "{platform}/{title} [{quality}]")
+        self._add_option(self.filename_template_combo, "settings_tpl_series", "{series}/{season}/{title} [{quality}]")
+        self._add_option(self.filename_template_combo, "settings_tpl_author", "{uploader}/{title} [{quality}]")
+        self._add_option(self.filename_template_combo, "settings_tpl_custom", "custom")
         tpl_layout.addWidget(self.tpl_label)
         tpl_layout.addStretch()
         tpl_layout.addWidget(self.filename_template_combo)
         v_layout.addLayout(tpl_layout)
 
-        tip_tpl = "Переменные: {title}, {quality}, {platform}, {series}, {season}, {episode}, {uploader}.\nСимвол '/' создает подпапки автоматически."
-        self._apply_tooltip(self.tpl_label, tip_tpl)
-        self._apply_tooltip(self.filename_template_combo, tip_tpl)
+        self._apply_tooltip(self.tpl_label, "settings_tip_tpl")
+        self._apply_tooltip(self.filename_template_combo, "settings_tip_tpl")
 
         self.custom_tpl_widget = QWidget()
         custom_tpl_layout = QHBoxLayout(self.custom_tpl_widget)
         custom_tpl_layout.setContentsMargins(20, 0, 0, 0)
         custom_tpl_layout.setSpacing(10)
-        custom_tpl_lbl = BodyLabel("Свой шаблон:")
+        custom_tpl_lbl = BodyLabel(self.translator.translate("settings_custom_template"))
+        custom_tpl_lbl.setProperty("text_key", "settings_custom_template")
         self.custom_tpl_input = LineEdit()
         self.custom_tpl_input.setPlaceholderText("{platform}/{series}/{title} [{quality}]")
         self.custom_tpl_input.setFixedWidth(290)
@@ -512,7 +543,7 @@ class SettingsTab(QWidget):
         custom_tpl_layout.addWidget(self.custom_tpl_input)
         v_layout.addWidget(self.custom_tpl_widget)
         self.custom_tpl_widget.setVisible(False)
-        self._apply_tooltip(self.custom_tpl_input, tip_tpl)
+        self._apply_tooltip(self.custom_tpl_input, "settings_tip_tpl")
 
         # Архив загрузок (download_archive)
         archive_layout = QHBoxLayout()
@@ -520,9 +551,8 @@ class SettingsTab(QWidget):
         self.archive_label.setProperty("text_key", "download_archive_label")
         self.archive_label.setText(self.translator.translate("download_archive_label", "Пропускать уже скачанные видео (архив)"))
         self.archive_checkbox = SwitchButton()
-        self.archive_checkbox.setOnText("Вкл")
-        self.archive_checkbox.setOffText("Выкл")
         self.btn_clear_archive = PushButton(self.translator.translate("clear_archive_btn", "Очистить архив"))
+        self.btn_clear_archive.setProperty("text_key", "clear_archive_btn")
         self.btn_clear_archive.setFixedWidth(145)
         archive_layout.addWidget(self.archive_label)
         archive_layout.addStretch()
@@ -530,9 +560,23 @@ class SettingsTab(QWidget):
         archive_layout.addWidget(self.archive_checkbox)
         v_layout.addLayout(archive_layout)
 
-        tip_archive = "Записывает ID скачанных роликов в data/archive.txt и пропускает их при повторной загрузке плейлистов/каналов."
-        self._apply_tooltip(self.archive_label, tip_archive)
-        self._apply_tooltip(self.archive_checkbox, tip_archive)
+        self._apply_tooltip(self.archive_label, "settings_tip_archive")
+        self._apply_tooltip(self.archive_checkbox, "settings_tip_archive")
+
+        # Очистка осиротевших временных файлов (.part / .ytdl / .temp.*)
+        cleanup_layout = QHBoxLayout()
+        self.cleanup_temp_label = BodyLabel()
+        self.cleanup_temp_label.setProperty("text_key", "cleanup_temp_label")
+        self.cleanup_temp_label.setText(self.translator.translate("cleanup_temp_label", "Временные файлы незавершённых загрузок"))
+        self.btn_cleanup_temp = PushButton(self.translator.translate("cleanup_temp_btn", "Очистить временные файлы"))
+        self.btn_cleanup_temp.setProperty("text_key", "cleanup_temp_btn")
+        self.btn_cleanup_temp.setFixedWidth(210)
+        self._apply_tooltip(self.cleanup_temp_label, "cleanup_temp_tooltip")
+        self._apply_tooltip(self.btn_cleanup_temp, "cleanup_temp_tooltip")
+        cleanup_layout.addWidget(self.cleanup_temp_label)
+        cleanup_layout.addStretch()
+        cleanup_layout.addWidget(self.btn_cleanup_temp)
+        v_layout.addLayout(cleanup_layout)
 
         layout.addWidget(self.accordion_sections['download_storage'])
 
@@ -553,17 +597,16 @@ class SettingsTab(QWidget):
         self.codec_label.setText(self.translator.translate("video_codec_preference", "Предпочтительный видеокодек"))
         self.codec_combo = ComboBox()
         self.codec_combo.setFixedWidth(260)
-        self.codec_combo.addItem("Авто (наилучшее качество: VP9/AV1/H264)", userData="auto")
-        self.codec_combo.addItem("H.264 / AVC (макс. совместимость с ТВ)", userData="h264")
-        self.codec_combo.addItem("AV1 / VP9 (меньше размер на диск)", userData="av1_vp9")
+        self._add_option(self.codec_combo, "settings_codec_auto", "auto")
+        self._add_option(self.codec_combo, "settings_codec_tv", "h264")
+        self._add_option(self.codec_combo, "settings_codec_size", "av1_vp9")
         codec_layout.addWidget(self.codec_label)
         codec_layout.addStretch()
         codec_layout.addWidget(self.codec_combo)
         v_layout.addLayout(codec_layout)
 
-        tip_codec = "Выбор приоритетного видеокодека:\n- Авто: наилучшее качество от источника.\n- H.264 / AVC: совместимость с телевизорами и старыми плеерами.\n- AV1 / VP9: эффективное сжатие."
-        self._apply_tooltip(self.codec_label, tip_codec)
-        self._apply_tooltip(self.codec_combo, tip_codec)
+        self._apply_tooltip(self.codec_label, "settings_tip_codec")
+        self._apply_tooltip(self.codec_combo, "settings_tip_codec")
 
         # Формат извлечения аудио
         audio_fmt_layout = QHBoxLayout()
@@ -579,9 +622,8 @@ class SettingsTab(QWidget):
         audio_fmt_layout.addWidget(self.audio_fmt_combo)
         v_layout.addLayout(audio_fmt_layout)
 
-        tip_afmt = "Целевой аудиоформат для режима 'Только аудио' и инструмента конвертации медиа."
-        self._apply_tooltip(self.audio_fmt_label, tip_afmt)
-        self._apply_tooltip(self.audio_fmt_combo, tip_afmt)
+        self._apply_tooltip(self.audio_fmt_label, "settings_tip_afmt")
+        self._apply_tooltip(self.audio_fmt_combo, "settings_tip_afmt")
 
         # Качество аудио / битрейт
         audio_bitrate_layout = QHBoxLayout()
@@ -590,19 +632,18 @@ class SettingsTab(QWidget):
         self.audio_bitrate_label.setText(self.translator.translate("audio_bitrate", "Качество / битрейт аудио"))
         self.audio_bitrate_combo = ComboBox()
         self.audio_bitrate_combo.setFixedWidth(180)
-        self.audio_bitrate_combo.addItem("320 kbps (Высокое)", userData="320")
+        self._add_option(self.audio_bitrate_combo, "settings_rate_high", "320")
         self.audio_bitrate_combo.addItem("256 kbps", userData="256")
-        self.audio_bitrate_combo.addItem("192 kbps (Стандарт)", userData="192")
-        self.audio_bitrate_combo.addItem("128 kbps (Эконом)", userData="128")
-        self.audio_bitrate_combo.addItem("VBR / Без сжатия", userData="VBR/Best")
+        self._add_option(self.audio_bitrate_combo, "settings_rate_normal", "192")
+        self._add_option(self.audio_bitrate_combo, "settings_rate_small", "128")
+        self._add_option(self.audio_bitrate_combo, "settings_rate_vbr", "VBR/Best")
         audio_bitrate_layout.addWidget(self.audio_bitrate_label)
         audio_bitrate_layout.addStretch()
         audio_bitrate_layout.addWidget(self.audio_bitrate_combo)
         v_layout.addLayout(audio_bitrate_layout)
 
-        tip_abitrate = "Битрейт звуковой дорожки. 320 kbps обеспечивает максимальное качество звучания для MP3."
-        self._apply_tooltip(self.audio_bitrate_label, tip_abitrate)
-        self._apply_tooltip(self.audio_bitrate_combo, tip_abitrate)
+        self._apply_tooltip(self.audio_bitrate_label, "settings_tip_abitrate")
+        self._apply_tooltip(self.audio_bitrate_combo, "settings_tip_abitrate")
 
         # Вшивание метаданных и тегов (ID3)
         meta_layout = QHBoxLayout()
@@ -610,16 +651,13 @@ class SettingsTab(QWidget):
         self.meta_lbl.setProperty("text_key", "embed_metadata")
         self.meta_lbl.setText(self.translator.translate("embed_metadata", "Вшивать метаданные и ID3-теги"))
         self.embed_metadata_checkbox = SwitchButton()
-        self.embed_metadata_checkbox.setOnText("Вкл")
-        self.embed_metadata_checkbox.setOffText("Выкл")
         meta_layout.addWidget(self.meta_lbl)
         meta_layout.addStretch()
         meta_layout.addWidget(self.embed_metadata_checkbox)
         v_layout.addLayout(meta_layout)
 
-        tip_meta = "Автоматически записывает название, имя автора, дату и описание прямо внутрь скачанного аудио/видео файла."
-        self._apply_tooltip(self.meta_lbl, tip_meta)
-        self._apply_tooltip(self.embed_metadata_checkbox, tip_meta)
+        self._apply_tooltip(self.meta_lbl, "settings_tip_meta")
+        self._apply_tooltip(self.embed_metadata_checkbox, "settings_tip_meta")
 
         # Вшивание обложки в аудиофайлы
         thumb_layout = QHBoxLayout()
@@ -627,16 +665,13 @@ class SettingsTab(QWidget):
         self.thumb_lbl.setProperty("text_key", "embed_thumbnail")
         self.thumb_lbl.setText(self.translator.translate("embed_thumbnail", "Вшивать обложку трека (Cover Art)"))
         self.embed_thumbnail_checkbox = SwitchButton()
-        self.embed_thumbnail_checkbox.setOnText("Вкл")
-        self.embed_thumbnail_checkbox.setOffText("Выкл")
         thumb_layout.addWidget(self.thumb_lbl)
         thumb_layout.addStretch()
         thumb_layout.addWidget(self.embed_thumbnail_checkbox)
         v_layout.addLayout(thumb_layout)
 
-        tip_thumb = "Встраивает превью видео в качестве обложки музыкального аудиофайла (отображается в плеерах Windows и смартфонах)."
-        self._apply_tooltip(self.thumb_lbl, tip_thumb)
-        self._apply_tooltip(self.embed_thumbnail_checkbox, tip_thumb)
+        self._apply_tooltip(self.thumb_lbl, "settings_tip_thumb")
+        self._apply_tooltip(self.embed_thumbnail_checkbox, "settings_tip_thumb")
 
         # Субтитры
         sub_layout = QHBoxLayout()
@@ -644,16 +679,13 @@ class SettingsTab(QWidget):
         self.sub_lbl.setProperty("text_key", "download_subtitles")
         self.sub_lbl.setText(self.translator.translate("download_subtitles", "Скачивать субтитры (если доступны)"))
         self.subtitles_checkbox = SwitchButton()
-        self.subtitles_checkbox.setOnText("Вкл")
-        self.subtitles_checkbox.setOffText("Выкл")
         sub_layout.addWidget(self.sub_lbl)
         sub_layout.addStretch()
         sub_layout.addWidget(self.subtitles_checkbox)
         v_layout.addLayout(sub_layout)
 
-        tip_sub = "Автоматически загружает текстовые дорожки субтитров при их наличии."
-        self._apply_tooltip(self.sub_lbl, tip_sub)
-        self._apply_tooltip(self.subtitles_checkbox, tip_sub)
+        self._apply_tooltip(self.sub_lbl, "settings_tip_sub")
+        self._apply_tooltip(self.subtitles_checkbox, "settings_tip_sub")
 
         # Параметры субтитров (языки, режим, формат)
         self.subtitles_options_widget = QWidget()
@@ -661,17 +693,18 @@ class SettingsTab(QWidget):
         sub_opts_layout.setContentsMargins(20, 0, 0, 0)
         sub_opts_layout.setSpacing(10)
 
-        lbl_sub_langs = BodyLabel("Языки:")
+        lbl_sub_langs = BodyLabel(self.translator.translate("settings_sub_languages"))
+        lbl_sub_langs.setProperty("text_key", "settings_sub_languages")
         self.subtitles_langs_input = LineEdit()
         self.subtitles_langs_input.setPlaceholderText("ru, en")
         self.subtitles_langs_input.setFixedWidth(110)
-        self._apply_tooltip(self.subtitles_langs_input, "Коды языков через запятую (например: ru, en, uk, ja или all)")
+        self._apply_tooltip(self.subtitles_langs_input, "settings_tip_langs")
 
         self.subtitles_mode_combo = ComboBox()
         self.subtitles_mode_combo.setFixedWidth(210)
-        self.subtitles_mode_combo.addItem("Вшить в видео (MP4 / MKV)", userData="embed")
-        self.subtitles_mode_combo.addItem("Отдельный файл рядом", userData="separate")
-        self.subtitles_mode_combo.addItem("Вшить + отдельный файл", userData="both")
+        self._add_option(self.subtitles_mode_combo, "settings_sub_embed", "embed")
+        self._add_option(self.subtitles_mode_combo, "settings_sub_file", "separate")
+        self._add_option(self.subtitles_mode_combo, "settings_sub_both", "both")
 
         self.subtitles_format_combo = ComboBox()
         self.subtitles_format_combo.setFixedWidth(100)
@@ -693,16 +726,13 @@ class SettingsTab(QWidget):
         self.sb_lbl.setProperty("text_key", "sponsorblock")
         self.sb_lbl.setText(self.translator.translate("sponsorblock", "Вырезать спонсорскую рекламу (SponsorBlock)"))
         self.sponsorblock_checkbox = SwitchButton()
-        self.sponsorblock_checkbox.setOnText("Вкл")
-        self.sponsorblock_checkbox.setOffText("Выкл")
         sb_layout.addWidget(self.sb_lbl)
         sb_layout.addStretch()
         sb_layout.addWidget(self.sponsorblock_checkbox)
         v_layout.addLayout(sb_layout)
 
-        tip_sb = "Автоматически вырезает спонсорские интеграции, заставки и саморекламу из роликов YouTube на основе базы сообщества."
-        self._apply_tooltip(self.sb_lbl, tip_sb)
-        self._apply_tooltip(self.sponsorblock_checkbox, tip_sb)
+        self._apply_tooltip(self.sb_lbl, "settings_tip_sb")
+        self._apply_tooltip(self.sponsorblock_checkbox, "settings_tip_sb")
 
         # Главы (Chapters): вшивание и нарезка
         ch_embed_layout = QHBoxLayout()
@@ -710,32 +740,26 @@ class SettingsTab(QWidget):
         self.embed_chapters_lbl.setProperty("text_key", "embed_chapters")
         self.embed_chapters_lbl.setText(self.translator.translate("embed_chapters", "Вшивать главы в видео и аудио (Chapters)"))
         self.embed_chapters_checkbox = SwitchButton()
-        self.embed_chapters_checkbox.setOnText("Вкл")
-        self.embed_chapters_checkbox.setOffText("Выкл")
         ch_embed_layout.addWidget(self.embed_chapters_lbl)
         ch_embed_layout.addStretch()
         ch_embed_layout.addWidget(self.embed_chapters_checkbox)
         v_layout.addLayout(ch_embed_layout)
 
-        tip_ch_embed = "Добавляет метки глав YouTube внутрь медиафайла для удобной навигации в плеере."
-        self._apply_tooltip(self.embed_chapters_lbl, tip_ch_embed)
-        self._apply_tooltip(self.embed_chapters_checkbox, tip_ch_embed)
+        self._apply_tooltip(self.embed_chapters_lbl, "settings_tip_ch_embed")
+        self._apply_tooltip(self.embed_chapters_checkbox, "settings_tip_ch_embed")
 
         ch_split_layout = QHBoxLayout()
         self.split_chapters_lbl = BodyLabel()
         self.split_chapters_lbl.setProperty("text_key", "split_chapters")
-        self.split_chapters_lbl.setText(self.translator.translate("split_chapters", "Разбивать видео на файлы по главам"))
+        self.split_chapters_lbl.setText(self.translator.translate("split_chapters", "Дополнительно сохранять главы отдельными файлами"))
         self.split_chapters_checkbox = SwitchButton()
-        self.split_chapters_checkbox.setOnText("Вкл")
-        self.split_chapters_checkbox.setOffText("Выкл")
         ch_split_layout.addWidget(self.split_chapters_lbl)
         ch_split_layout.addStretch()
         ch_split_layout.addWidget(self.split_chapters_checkbox)
         v_layout.addLayout(ch_split_layout)
 
-        tip_ch_split = "Нарезает видео с главами на отдельные файлы в подпапку <Название>/<01 - Глава>."
-        self._apply_tooltip(self.split_chapters_lbl, tip_ch_split)
-        self._apply_tooltip(self.split_chapters_checkbox, tip_ch_split)
+        self._apply_tooltip(self.split_chapters_lbl, "settings_tip_ch_split")
+        self._apply_tooltip(self.split_chapters_checkbox, "settings_tip_ch_split")
 
         layout.addWidget(self.accordion_sections['formats_codecs'])
 
@@ -748,8 +772,7 @@ class SettingsTab(QWidget):
             default_expanded=False,
         )
 
-        tip_qual = "Индивидуальное разрешение видео по умолчанию при добавлении ссылок с соответствующей платформы."
-        self._apply_tooltip(self.quality_group_box, tip_qual)
+        self._apply_tooltip(self.quality_group_box, "settings_tip_qual")
 
         grid_layout = QGridLayout()
         grid_layout.setContentsMargins(0, 0, 0, 0)
@@ -777,7 +800,7 @@ class SettingsTab(QWidget):
             combo.setMinimumWidth(130)
             self.quality_combos[platform] = combo
 
-            self._apply_tooltip(combo, f"Качество видео по умолчанию для сервиса {platform}.")
+            self._apply_tooltip(combo, "settings_tip_qual")
 
             grid_col_offset = col * 3
 
@@ -802,8 +825,7 @@ class SettingsTab(QWidget):
         )
         v_layout = card.content_layout()
 
-        tip_sniffer = "Автономный сетевой анализатор на базе Chromium: активируется при сбое прямого экстрактора yt-dlp для перехвата m3u8, mpd и прямых видеопотоков."
-        self._apply_tooltip(card, tip_sniffer)
+        self._apply_tooltip(card, "settings_tip_sniffer")
 
         # Тумблер включения каскадного сниффера
         sniffer_enable_layout = QHBoxLayout()
@@ -811,16 +833,13 @@ class SettingsTab(QWidget):
         self.sniffer_enable_label.setProperty("text_key", "sniffer_enable_title")
         self.sniffer_enable_label.setText(self.translator.translate("sniffer_enable_title", "Использовать каскадный перехватчик (фоллбэк при сбое yt-dlp)"))
         self.sniffer_enabled_checkbox = SwitchButton()
-        self.sniffer_enabled_checkbox.setOnText("Вкл")
-        self.sniffer_enabled_checkbox.setOffText("Выкл")
         sniffer_enable_layout.addWidget(self.sniffer_enable_label)
         sniffer_enable_layout.addStretch()
         sniffer_enable_layout.addWidget(self.sniffer_enabled_checkbox)
         v_layout.addLayout(sniffer_enable_layout)
 
-        tip_switch = "Если включено, программа автоматически запустит защищенный headless-браузер для захвата потока, если yt-dlp не поддерживает данный сайт."
-        self._apply_tooltip(self.sniffer_enable_label, tip_switch)
-        self._apply_tooltip(self.sniffer_enabled_checkbox, tip_switch)
+        self._apply_tooltip(self.sniffer_enable_label, "settings_tip_switch")
+        self._apply_tooltip(self.sniffer_enabled_checkbox, "settings_tip_switch")
 
         # Контейнер дополнительных опций сниффера
         self.sniffer_options_widget = QWidget()
@@ -839,7 +858,7 @@ class SettingsTab(QWidget):
         self.sniffer_timeout_spin.setValue(18)
         self.sniffer_timeout_spin.setSingleStep(1)
         self.sniffer_timeout_spin.setMinimumWidth(110)
-        self.sniffer_timeout_spin.setSuffix(" с")
+        self.sniffer_timeout_spin.setSuffix(self.translator.translate("settings_seconds_unit"))
 
         timeout_layout.addWidget(self.sniffer_timeout_label)
         timeout_layout.addSpacing(10)
@@ -847,9 +866,8 @@ class SettingsTab(QWidget):
         timeout_layout.addStretch()
         opts_layout.addLayout(timeout_layout)
 
-        tip_timeout = "Время в секундах (5-60 с), в течение которого сниффер ожидает инициализацию медиаплеера и сетевой запрос m3u8/mpd."
-        self._apply_tooltip(self.sniffer_timeout_label, tip_timeout)
-        self._apply_tooltip(self.sniffer_timeout_spin, tip_timeout)
+        self._apply_tooltip(self.sniffer_timeout_label, "settings_tip_timeout")
+        self._apply_tooltip(self.sniffer_timeout_spin, "settings_tip_timeout")
 
         v_layout.addWidget(self.sniffer_options_widget)
         layout.addWidget(self.accordion_sections['sniffer'])
@@ -876,16 +894,13 @@ class SettingsTab(QWidget):
         self.cookies_lbl_title.setProperty("text_key", "use_cookies")
         self.cookies_lbl_title.setText(self.translator.translate("use_cookies", "Использовать Cookies"))
         self.cookies_checkbox = SwitchButton()
-        self.cookies_checkbox.setOnText("Вкл")
-        self.cookies_checkbox.setOffText("Выкл")
         cookies_layout.addWidget(self.cookies_lbl_title)
         cookies_layout.addStretch()
         cookies_layout.addWidget(self.cookies_checkbox)
         v_layout.addLayout(cookies_layout)
 
-        tip_cookies = "Передает авторизацию из браузера в программу. Необходимо для скачивания 1080p+ на YouTube, закрытых видео VK и обхода возрастных ограничений."
-        self._apply_tooltip(self.cookies_lbl_title, tip_cookies)
-        self._apply_tooltip(self.cookies_checkbox, tip_cookies)
+        self._apply_tooltip(self.cookies_lbl_title, "settings_tip_cookies")
+        self._apply_tooltip(self.cookies_checkbox, "settings_tip_cookies")
 
         # Опции куки
         self.cookies_options_widget = QWidget()
@@ -915,9 +930,11 @@ class SettingsTab(QWidget):
 
         # Тестирование чтения cookies и справка
         cookie_test_layout = QHBoxLayout()
-        self.btn_test_cookies = PushButton("Проверить cookies")
+        self.btn_test_cookies = PushButton(self.translator.translate("settings_test_cookie"))
+        self.btn_test_cookies.setProperty("text_key", "settings_test_cookie")
         self.btn_test_cookies.setIcon(FluentIcon.ACCEPT)
-        self.btn_cookie_help = PushButton("Без закрытия браузера")
+        self.btn_cookie_help = PushButton(self.translator.translate("settings_cookie_help"))
+        self.btn_cookie_help.setProperty("text_key", "settings_cookie_help")
         self.btn_cookie_help.setIcon(FluentIcon.HELP)
         self.btn_cookie_help.clicked.connect(self.show_cookie_help_dialog)
         self.lbl_cookie_status = BodyLabel("")
@@ -936,7 +953,8 @@ class SettingsTab(QWidget):
         self.rb_cookie_file.setText(self.translator.translate("cookie_file", "Файл cookie"))
         self.cookies_lbl = BodyLabel()
         self.cookies_lbl.setObjectName('ActionLinkLabel')
-        self.cookies_btn = PushButton("Выбрать файл")
+        self.cookies_btn = PushButton(self.translator.translate("settings_choose_file"))
+        self.cookies_btn.setProperty("text_key", "settings_choose_file")
         self.cookies_btn.setIcon(FluentIcon.DOCUMENT)
 
         file_opt_layout.addWidget(self.rb_cookie_file)
@@ -958,8 +976,7 @@ class SettingsTab(QWidget):
         )
         v_layout = card.content_layout()
 
-        tip_diag = "Проверка состояния системных утилит (Deno, FFmpeg) и измерение сетевой задержки к медиа-сервисам."
-        self._apply_tooltip(card, tip_diag)
+        self._apply_tooltip(card, "settings_tip_diag")
 
         # Deno статус
         deno_layout = QHBoxLayout()
@@ -971,7 +988,8 @@ class SettingsTab(QWidget):
         self.lbl_deno_icon.setFixedSize(16, 16)
         self.lbl_deno_status = BodyLabel()
 
-        self.btn_copy_deno_cmd = PushButton("Копировать команду установки")
+        self.btn_copy_deno_cmd = PushButton(self.translator.translate("settings_copy_command"))
+        self.btn_copy_deno_cmd.setProperty("text_key", "settings_copy_command")
         self.btn_copy_deno_cmd.setIcon(FluentIcon.COPY)
         self.btn_copy_deno_cmd.clicked.connect(lambda: QApplication.clipboard().setText("irm https://deno.land/install.ps1 | iex"))
 
@@ -984,10 +1002,9 @@ class SettingsTab(QWidget):
         deno_layout.addWidget(self.btn_copy_deno_cmd)
         v_layout.addLayout(deno_layout)
 
-        tip_deno = "Среда выполнения Deno необходима yt-dlp для решения антибот-проверок (n-sig challenge) на YouTube. Предотвращает ошибки блокировок и низкую скорость."
-        self._apply_tooltip(self.lbl_deno_title, tip_deno)
-        self._apply_tooltip(self.lbl_deno_status, tip_deno)
-        self._apply_tooltip(self.btn_copy_deno_cmd, "Копирует команду PowerShell для установки Deno в один клик: irm https://deno.land/install.ps1 | iex")
+        self._apply_tooltip(self.lbl_deno_title, "settings_tip_deno")
+        self._apply_tooltip(self.lbl_deno_status, "settings_tip_deno")
+        self._apply_tooltip(self.btn_copy_deno_cmd, "settings_tip_copy")
 
         # FFmpeg статус
         ffmpeg_layout = QHBoxLayout()
@@ -1007,9 +1024,8 @@ class SettingsTab(QWidget):
         ffmpeg_layout.addStretch()
         v_layout.addLayout(ffmpeg_layout)
 
-        tip_ff = "Встроенный мультимедиа-комбайн FFmpeg/FFprobe: склейка потоков аудио и видео, нарезка, конвертация и инспектор MediaInfo."
-        self._apply_tooltip(self.lbl_ffmpeg_title, tip_ff)
-        self._apply_tooltip(self.lbl_ff_status, tip_ff)
+        self._apply_tooltip(self.lbl_ffmpeg_title, "settings_tip_ff")
+        self._apply_tooltip(self.lbl_ff_status, "settings_tip_ff")
 
         # Playwright & Chromium статус
         playwright_layout = QHBoxLayout()
@@ -1021,7 +1037,8 @@ class SettingsTab(QWidget):
         self.lbl_playwright_icon.setFixedSize(16, 16)
         self.lbl_playwright_status = BodyLabel()
 
-        self.btn_copy_playwright_cmd = PushButton("Копировать команду установки")
+        self.btn_copy_playwright_cmd = PushButton(self.translator.translate("settings_copy_command"))
+        self.btn_copy_playwright_cmd.setProperty("text_key", "settings_copy_command")
         self.btn_copy_playwright_cmd.setIcon(FluentIcon.COPY)
         self.btn_copy_playwright_cmd.clicked.connect(
             lambda: QApplication.clipboard().setText("pip install playwright && playwright install chromium")
@@ -1036,21 +1053,22 @@ class SettingsTab(QWidget):
         playwright_layout.addWidget(self.btn_copy_playwright_cmd)
         v_layout.addLayout(playwright_layout)
 
-        tip_pw = "Движок автоматизации Playwright и системный Edge/Chromium: обеспечивают перехват потоков на сайтах со сложными JS-плеерами."
-        self._apply_tooltip(self.lbl_playwright_title, tip_pw)
-        self._apply_tooltip(self.lbl_playwright_status, tip_pw)
-        self._apply_tooltip(self.btn_copy_playwright_cmd, "Копирует команду PowerShell/CMD для установки Playwright и браузера: pip install playwright && playwright install chromium")
+        self._apply_tooltip(self.lbl_playwright_title, "settings_tip_pw")
+        self._apply_tooltip(self.lbl_playwright_status, "settings_tip_pw")
+        self._apply_tooltip(self.btn_copy_playwright_cmd, "settings_tip_copy")
 
         self.update_status_indicators()
 
         # Тест сетевой доступности
         net_layout = QHBoxLayout()
-        self.btn_test_net = PushButton("Проверить отклик серверов")
+        self.btn_test_net = PushButton(self.translator.translate("settings_net_test"))
+        self.btn_test_net.setProperty("text_key", "settings_net_test")
         self.btn_test_net.setIcon(FluentIcon.SPEED_HIGH)
         self.btn_test_net.clicked.connect(self.on_test_net_clicked)
         self.lbl_net_status = BodyLabel()
         self.lbl_net_status.setObjectName('HintLabel')
         self.lbl_net_status.setTextFormat(Qt.TextFormat.RichText)
+        self.lbl_net_status.setProperty("text_key", "network_status_idle")
         self.lbl_net_status.setText(self.translator.translate("network_status_idle", "Нажмите для проверки сетевой задержки к YouTube, VK, RuTube, KinoPub"))
         self.lbl_net_status.setWordWrap(True)
 
@@ -1059,9 +1077,8 @@ class SettingsTab(QWidget):
         net_layout.addWidget(self.lbl_net_status, 1)
         v_layout.addLayout(net_layout)
 
-        tip_net = "Тестирует время отклика серверов (пинг) в миллисекундах до ключевых видеохостингов в реальном времени."
-        self._apply_tooltip(self.btn_test_net, tip_net)
-        self._apply_tooltip(self.lbl_net_status, tip_net)
+        self._apply_tooltip(self.btn_test_net, "settings_tip_net")
+        self._apply_tooltip(self.lbl_net_status, "settings_tip_net")
 
         layout.addWidget(self.accordion_sections['diagnostics'])
 
@@ -1089,9 +1106,8 @@ class SettingsTab(QWidget):
         theme_layout.addWidget(self.theme_combo)
         v_layout.addLayout(theme_layout)
 
-        tip_theme = "Смена цветовой схемы интерфейса: тёмная (Fluent Dark) или светлая (Fluent Light)."
-        self._apply_tooltip(self.theme_label, tip_theme)
-        self._apply_tooltip(self.theme_combo, tip_theme)
+        self._apply_tooltip(self.theme_label, "settings_tip_theme")
+        self._apply_tooltip(self.theme_combo, "settings_tip_theme")
 
         # Настройка работы в трее
         tray_layout = QHBoxLayout()
@@ -1099,16 +1115,13 @@ class SettingsTab(QWidget):
         self.tray_label.setProperty("text_key", "tray")
         self.tray_label.setText(self.translator.translate("tray", "Сворачивать в трей при закрытии"))
         self.tray_checkbox = SwitchButton()
-        self.tray_checkbox.setOnText("Вкл")
-        self.tray_checkbox.setOffText("Выкл")
         tray_layout.addWidget(self.tray_label)
         tray_layout.addStretch()
         tray_layout.addWidget(self.tray_checkbox)
         v_layout.addLayout(tray_layout)
 
-        tip_tray = "При нажатии на крестик окно программы сворачивается в системный трей Windows, не прерывая активные загрузки."
-        self._apply_tooltip(self.tray_label, tip_tray)
-        self._apply_tooltip(self.tray_checkbox, tip_tray)
+        self._apply_tooltip(self.tray_label, "settings_tip_tray")
+        self._apply_tooltip(self.tray_checkbox, "settings_tip_tray")
 
         # Мониторинг буфера обмена
         clipboard_layout = QHBoxLayout()
@@ -1116,16 +1129,13 @@ class SettingsTab(QWidget):
         self.clipboard_label.setProperty("text_key", "clipboard_monitor")
         self.clipboard_label.setText(self.translator.translate("clipboard_monitor", "Отслеживать ссылки в буфере обмена"))
         self.clipboard_checkbox = SwitchButton()
-        self.clipboard_checkbox.setOnText("Вкл")
-        self.clipboard_checkbox.setOffText("Выкл")
         clipboard_layout.addWidget(self.clipboard_label)
         clipboard_layout.addStretch()
         clipboard_layout.addWidget(self.clipboard_checkbox)
         v_layout.addLayout(clipboard_layout)
 
-        tip_clip = "Автоматически распознает ссылки на поддерживаемые видео, скопированные в буфер обмена Windows, и предлагает добавить их в очередь."
-        self._apply_tooltip(self.clipboard_label, tip_clip)
-        self._apply_tooltip(self.clipboard_checkbox, tip_clip)
+        self._apply_tooltip(self.clipboard_label, "settings_tip_clip")
+        self._apply_tooltip(self.clipboard_checkbox, "settings_tip_clip")
 
         # Действие по завершению всех загрузок
         completion_layout = QHBoxLayout()
@@ -1134,18 +1144,17 @@ class SettingsTab(QWidget):
         self.completion_label.setText(self.translator.translate("on_completion_action", "По завершению всех загрузок"))
         self.completion_combo = ComboBox()
         self.completion_combo.setFixedWidth(180)
-        self.completion_combo.addItem("Ничего не делать", userData="none")
-        self.completion_combo.addItem("Выключить ПК", userData="shutdown")
-        self.completion_combo.addItem("Спящий режим", userData="sleep")
-        self.completion_combo.addItem("Закрыть программу", userData="exit_app")
+        self._add_option(self.completion_combo, "settings_finish_none", "none")
+        self._add_option(self.completion_combo, "settings_finish_shutdown", "shutdown")
+        self._add_option(self.completion_combo, "settings_finish_sleep", "sleep")
+        self._add_option(self.completion_combo, "settings_finish_exit", "exit_app")
         completion_layout.addWidget(self.completion_label)
         completion_layout.addStretch()
         completion_layout.addWidget(self.completion_combo)
         v_layout.addLayout(completion_layout)
 
-        tip_comp = "Действие, которое выполнит ПК после того, как все файлы в очереди успешно скачаются (автовыключение или спящий режим)."
-        self._apply_tooltip(self.completion_label, tip_comp)
-        self._apply_tooltip(self.completion_combo, tip_comp)
+        self._apply_tooltip(self.completion_label, "settings_tip_comp")
+        self._apply_tooltip(self.completion_combo, "settings_tip_comp")
 
         # Портативный режим (data/settings.ini)
         portable_layout = QHBoxLayout()
@@ -1153,24 +1162,23 @@ class SettingsTab(QWidget):
         self.portable_label.setProperty("text_key", "portable_mode")
         self.portable_label.setText(self.translator.translate("portable_mode", "Портативный режим (хранить настройки в data/)"))
         self.portable_checkbox = SwitchButton()
-        self.portable_checkbox.setOnText("Вкл")
-        self.portable_checkbox.setOffText("Выкл")
         portable_layout.addWidget(self.portable_label)
         portable_layout.addStretch()
         portable_layout.addWidget(self.portable_checkbox)
         v_layout.addLayout(portable_layout)
 
-        tip_port = "Сохраняет все настройки и историю в локальную папку data/settings.ini вместо реестра Windows (удобно для запуска с USB-флешки)."
-        self._apply_tooltip(self.portable_label, tip_port)
-        self._apply_tooltip(self.portable_checkbox, tip_port)
+        self._apply_tooltip(self.portable_label, "settings_tip_port")
+        self._apply_tooltip(self.portable_checkbox, "settings_tip_port")
 
         # Экспорт и импорт резервной копии
         backup_layout = QHBoxLayout()
         self.backup_label = BodyLabel()
         self.backup_label.setProperty("text_key", "backup_settings_label")
-        self.backup_label.setText(self.translator.translate("backup_settings_label", "Резервная копия (настройки и история)"))
+        self.backup_label.setText(self.translator.translate("backup_settings_label", "Копия настроек, истории и очереди"))
         self.btn_export_backup = PushButton(FluentIcon.SAVE, self.translator.translate("export_backup_btn", "Экспорт..."))
         self.btn_import_backup = PushButton(FluentIcon.FOLDER, self.translator.translate("import_backup_btn", "Импорт..."))
+        self.btn_export_backup.setProperty("text_key", "export_backup_btn")
+        self.btn_import_backup.setProperty("text_key", "import_backup_btn")
         backup_layout.addWidget(self.backup_label)
         backup_layout.addStretch()
         backup_layout.addWidget(self.btn_export_backup)
@@ -1181,7 +1189,7 @@ class SettingsTab(QWidget):
 
     def on_test_net_clicked(self):
         self.btn_test_net.setEnabled(False)
-        self.lbl_net_status.setText("Тестирование соединения с серверами...")
+        self.lbl_net_status.setText(self.translator.translate("settings_testing_net"))
         self._ping_thread = PingTestThread(self)
         self._ping_thread.result_ready.connect(self._on_ping_result)
         self._ping_thread.start()
@@ -1220,6 +1228,7 @@ class SettingsTab(QWidget):
         self.theme_combo.currentIndexChanged.connect(self.on_setting_changed)
         self.auto_start_checkbox.checkedChanged.connect(self.on_setting_changed)
         self.parallel_downloads_spin.valueChanged.connect(self.on_setting_changed)
+        self.auto_retry_spin.valueChanged.connect(self.on_setting_changed)
         self.save_path_btn.clicked.connect(self.on_select_save_path)
         self.sniffer_enabled_checkbox.checkedChanged.connect(self.on_setting_changed)
         self.sniffer_timeout_spin.valueChanged.connect(self.on_setting_changed)
@@ -1229,6 +1238,7 @@ class SettingsTab(QWidget):
         self.split_chapters_checkbox.checkedChanged.connect(self.on_setting_changed)
         self.archive_checkbox.checkedChanged.connect(self.on_setting_changed)
         self.btn_clear_archive.clicked.connect(self.on_clear_archive_clicked)
+        self.btn_cleanup_temp.clicked.connect(self.on_cleanup_temp_clicked)
         self.btn_export_backup.clicked.connect(self.on_export_backup_clicked)
         self.btn_import_backup.clicked.connect(self.on_import_backup_clicked)
         self.cookies_checkbox.checkedChanged.connect(self.on_setting_changed)
@@ -1264,6 +1274,7 @@ class SettingsTab(QWidget):
             self.theme_combo.currentIndexChanged,
             self.auto_start_checkbox.checkedChanged,
             self.parallel_downloads_spin.valueChanged,
+            self.auto_retry_spin.valueChanged,
             self.save_path_btn.clicked,
             self.subtitles_checkbox.checkedChanged,
             self.sponsorblock_checkbox.checkedChanged,
@@ -1271,6 +1282,7 @@ class SettingsTab(QWidget):
             self.split_chapters_checkbox.checkedChanged,
             self.archive_checkbox.checkedChanged,
             self.btn_clear_archive.clicked,
+            self.btn_cleanup_temp.clicked,
             self.btn_export_backup.clicked,
             self.btn_import_backup.clicked,
             self.cookies_checkbox.checkedChanged,
@@ -1331,13 +1343,35 @@ class SettingsTab(QWidget):
         curr_data = self.speed_combo.currentData() if self.speed_combo.count() > 0 else None
         self.speed_combo.clear()
         for bytes_val, key, default_text in SPEED_PRESETS:
-            label = self.translator.translate(key, default_text) if key else default_text
+            if key:
+                label = self.translator.translate(key, default_text)
+            else:
+                unit = "settings_mb_sec" if bytes_val >= 1024 ** 2 else "settings_kb_sec"
+                label = f"{default_text.split()[0]} {self.translator.translate(unit)}"
             self.speed_combo.addItem(label, userData=bytes_val)
         if curr_data is not None:
             self.set_combo_by_data(self.speed_combo, curr_data)
         self.speed_combo.blockSignals(False)
 
+    def _add_option(self, combo, key, value):
+        self._option_keys.append((combo, combo.count(), key))
+        combo.addItem(self.translator.translate(key), userData=value)
+
     def update_translations(self):
+        self.sniffer_timeout_spin.setSuffix(self.translator.translate("settings_seconds_unit"))
+        for switch in self.findChildren(SwitchButton):
+            switch.setOnText(self.translator.translate("on"))
+            switch.setOffText(self.translator.translate("off"))
+        for combo, index, key in self._option_keys:
+            label = self.translator.translate(key)
+            if combo is self.filename_template_combo and combo.itemData(index) != "custom":
+                label = f"{label} ({combo.itemData(index)})"
+            combo.setItemText(index, label)
+        for widget in self.findChildren(QWidget):
+            key = widget.property("tooltip_key")
+            if key:
+                widget.setToolTip(self.translator.translate(key))
+        self.update_status_indicators()
         if hasattr(self, 'settings_title_lbl'):
             self.settings_title_lbl.setText(self.translator.translate('settings_page_title', 'Настройки'))
         if hasattr(self, 'btn_expand_all'):
@@ -1397,6 +1431,7 @@ class SettingsTab(QWidget):
         self.set_combo_by_data(self.theme_combo, theme)
 
         self.parallel_downloads_spin.setValue(int(self.settings.value('parallel_downloads', 2)))
+        self.auto_retry_spin.setValue(max(0, min(5, int(self.settings.value('auto_retry_count', 2, type=int)))))
 
         save_path = self.settings.value('save_path', '')
         if save_path:
@@ -1510,6 +1545,7 @@ class SettingsTab(QWidget):
         self.settings.setValue('sniffer_timeout', self.sniffer_timeout_spin.value())
         self.update_sniffer_widgets_state()
         self.settings.setValue('parallel_downloads', self.parallel_downloads_spin.value())
+        self.settings.setValue('auto_retry_count', self.auto_retry_spin.value())
         if hasattr(self.parent_window, 'thread_pool') and self.parent_window.thread_pool:
             self.parent_window.thread_pool.setMaxThreadCount(max(self.parallel_downloads_spin.value() + 8, 10))
 
@@ -1609,11 +1645,58 @@ class SettingsTab(QWidget):
             except Exception as e:
                 QMessageBox.warning(self, self.translator.translate('error', 'Ошибка'), str(e))
 
+    def on_cleanup_temp_clicked(self):
+        from .path_manager import get_downloads_dir
+        from .queue_store import cleanup_temp_download_files
+
+        from .download_task import DownloadTask
+
+        dm = getattr(self.parent_window, 'download_manager', None)
+
+        def has_unfinished_tasks():
+            return dm is None or dm.queue_busy or any(
+                task.status != DownloadTask.Status.COMPLETED for task in dm.tasks
+            )
+
+        if has_unfinished_tasks():
+            QMessageBox.warning(
+                self,
+                self.translator.translate('warning', 'Внимание'),
+                self.translator.translate(
+                    'cleanup_temp_active_warn',
+                    'Перед очисткой завершите или удалите незавершённые задачи из очереди.'
+                )
+            )
+            return
+
+        target_dir = str(self.settings.value('save_path', '') or '').strip() or get_downloads_dir()
+        if QMessageBox.question(
+            self, self.translator.translate('cleanup_temp_btn'),
+            self.translator.translate('cleanup_temp_confirm').format(folder=target_dir),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No
+        ) != QMessageBox.StandardButton.Yes:
+            return
+        # The modal dialog runs a nested event loop. A new task may have arrived.
+        if has_unfinished_tasks():
+            return
+        removed, freed = cleanup_temp_download_files(target_dir)
+        if removed > 0:
+            freed_mb = freed / (1024 * 1024)
+            msg = self.translator.translate(
+                'cleanup_temp_done',
+                'Удалено временных файлов: {count} (освобождено {mb:.1f} МБ).'
+            ).format(count=removed, mb=freed_mb)
+            if hasattr(self.parent_window, 'update_disk_space'):
+                self.parent_window.update_disk_space()
+        else:
+            msg = self.translator.translate('cleanup_temp_none', 'Осиротевшие временные файлы не найдены.')
+        QMessageBox.information(self, self.translator.translate('info', 'Информация'), msg)
+
     def on_export_backup_clicked(self):
         from .path_manager import get_data_dir
         path, _ = QFileDialog.getSaveFileName(
             self,
-            self.translator.translate('export_backup_title', 'Экспорт настроек и истории'),
+            self.translator.translate('export_backup_title', 'Экспорт настроек, истории и очереди'),
             'umd_backup.zip',
             'ZIP Archives (*.zip)'
         )
@@ -1623,6 +1706,10 @@ class SettingsTab(QWidget):
             self.parent_window._history_manager.flush()
         elif getattr(self.parent_window, '_history_page', None) and hasattr(self.parent_window._history_page, 'history_manager'):
             self.parent_window._history_page.history_manager.flush()
+        manager = getattr(self.parent_window, 'download_manager', None)
+        if manager is not None and not manager.save_queue():
+            QMessageBox.warning(self, self.translator.translate('error'), self.translator.translate('backup_queue_error'))
+            return
         ok, res = export_app_backup(self.settings, get_data_dir(), path)
         if ok:
             QMessageBox.information(
@@ -1637,13 +1724,17 @@ class SettingsTab(QWidget):
         from .path_manager import get_data_dir
         path, _ = QFileDialog.getOpenFileName(
             self,
-            self.translator.translate('import_backup_title', 'Импорт настроек и истории'),
+            self.translator.translate('import_backup_title', 'Импорт настроек, истории и очереди'),
             '',
             'ZIP Archives (*.zip)'
         )
         if not path:
             return
-        ok, count = import_app_backup(self.settings, get_data_dir(), path)
+        manager = getattr(self.parent_window, 'download_manager', None)
+        if manager is not None and manager.queue_busy:
+            QMessageBox.warning(self, self.translator.translate('warning'), self.translator.translate('backup_busy'))
+            return
+        ok, count = import_app_backup(self.settings, get_data_dir(), path, manager)
         if ok:
             self.load_settings()
             ThemeManager(self.settings, self.parent_window).apply_theme()
@@ -1718,7 +1809,7 @@ class SettingsTab(QWidget):
     def on_test_cookies_clicked(self):
         browser = self.cookie_browser_combo.currentData()
         if not browser or browser == 'none':
-            self.lbl_cookie_status.setText("Выберите браузер в списке")
+            self.lbl_cookie_status.setText(self.translator.translate("settings_select_browser"))
             self.lbl_cookie_status.setObjectName("StatusLabelDanger")
             self._polish_widget(self.lbl_cookie_status)
             return
@@ -1860,7 +1951,7 @@ class SettingsTab(QWidget):
 
         if 'app_system' in sections:
             theme = str(self.settings.value('theme', 'dark') or 'dark').capitalize()
-            lang = str(self.settings.value('language', 'ru') or 'ru').upper()
+            lang = self.translator.current_language.upper()
             sections['app_system'].set_summary(f"{theme} · {lang}")
 
     def update_status_indicators(self):
@@ -1885,11 +1976,11 @@ class SettingsTab(QWidget):
         if hasattr(self, 'lbl_deno_icon') and hasattr(self, 'lbl_deno_status'):
             if deno_installed:
                 self.lbl_deno_icon.setIcon(FluentIcon.ACCEPT.colored(QColor('#107c41'), QColor('#10b981')))
-                self.lbl_deno_status.setText("Установлен и активен")
+                self.lbl_deno_status.setText(self.translator.translate("settings_installed"))
                 self.lbl_deno_status.setObjectName("StatusLabelSuccess")
             else:
                 self.lbl_deno_icon.setIcon(FluentIcon.INFO.colored(QColor('#b45309'), QColor('#f59e0b')))
-                self.lbl_deno_status.setText("Не обнаружен в системе (рекомендуется)")
+                self.lbl_deno_status.setText(self.translator.translate("settings_missing_rec"))
                 self.lbl_deno_status.setObjectName("StatusLabelWarning")
 
             f = self.lbl_deno_status.font()
@@ -1903,11 +1994,11 @@ class SettingsTab(QWidget):
         if hasattr(self, 'lbl_ff_icon') and hasattr(self, 'lbl_ff_status'):
             if ffmpeg_ok:
                 self.lbl_ff_icon.setIcon(FluentIcon.ACCEPT.colored(QColor('#107c41'), QColor('#10b981')))
-                self.lbl_ff_status.setText("Активен (assets/ffmpeg/bin)")
+                self.lbl_ff_status.setText(self.translator.translate("settings_ff_active"))
                 self.lbl_ff_status.setObjectName("StatusLabelSuccess")
             else:
                 self.lbl_ff_icon.setIcon(FluentIcon.CLOSE.colored(QColor('#dc2626'), QColor('#ef4444')))
-                self.lbl_ff_status.setText("Не найден")
+                self.lbl_ff_status.setText(self.translator.translate("settings_missing"))
                 self.lbl_ff_status.setObjectName("StatusLabelDanger")
 
             f = self.lbl_ff_status.font()
@@ -1918,15 +2009,15 @@ class SettingsTab(QWidget):
         if hasattr(self, 'lbl_playwright_icon') and hasattr(self, 'lbl_playwright_status'):
             if has_playwright and has_edge_or_chrome:
                 self.lbl_playwright_icon.setIcon(FluentIcon.ACCEPT.colored(QColor('#107c41'), QColor('#10b981')))
-                self.lbl_playwright_status.setText("Активен (Playwright + Edge/Chrome)")
+                self.lbl_playwright_status.setText(self.translator.translate("settings_pw_active"))
                 self.lbl_playwright_status.setObjectName("StatusLabelSuccess")
             elif has_playwright:
                 self.lbl_playwright_icon.setIcon(FluentIcon.INFO.colored(QColor('#b45309'), QColor('#f59e0b')))
-                self.lbl_playwright_status.setText("Playwright установлен (браузер не найден)")
+                self.lbl_playwright_status.setText(self.translator.translate("settings_pw_browser"))
                 self.lbl_playwright_status.setObjectName("StatusLabelWarning")
             else:
                 self.lbl_playwright_icon.setIcon(FluentIcon.INFO.colored(QColor('#b45309'), QColor('#f59e0b')))
-                self.lbl_playwright_status.setText("Не обнаружен (сниффер отключен)")
+                self.lbl_playwright_status.setText(self.translator.translate("settings_pw_missing"))
                 self.lbl_playwright_status.setObjectName("StatusLabelWarning")
 
             f_pw = self.lbl_playwright_status.font()
