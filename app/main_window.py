@@ -702,11 +702,11 @@ class MainWindow(QMainWindow):
         self.summary_info = QLabel("")
         self.summary_info.setObjectName('StatusLabel')
         self.summary_info.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
-        self.summary_info.setMinimumWidth(110)
+        self.summary_info.setMinimumWidth(0)
 
         self.status_label = QLabel(self.translator.translate('waiting'))
         self.status_label.setObjectName('StatusLabel')
-        self.status_label.setMinimumWidth(110)
+        self.status_label.setMinimumWidth(85)
         self.status_label.setMaximumWidth(360)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
@@ -757,6 +757,7 @@ class MainWindow(QMainWindow):
             from .files_tab import FilesTab
             self._files_page = FilesTab(self.translator, self)
             self.page_stack.removeWidget(self._placeholder_files)
+            self._files_page.go_downloads_requested.connect(lambda: self.page_stack.setCurrentIndex(0))
             self.page_stack.insertWidget(2, self._files_page)
         return self._files_page
 
@@ -1857,11 +1858,12 @@ class MainWindow(QMainWindow):
 
         saved_token = getattr(self, '_pending_bot_token', '')
         self._pending_bot_token = ''
-        if saved_token and not getattr(self.bot_manager, 'is_running', False):
+        if (saved_token and not self.bot_manager.is_running
+                and saved_token == str(self.settings.value('tg_bot_token', '') or '').strip()):
             try:
                 self.bot_manager.start_bot(saved_token)
             except Exception as e:
-                logger.error(f"Ошибка запуска бота (кривой токен): {e}")
+                logger.error("Ошибка запуска Telegram-бота (%s)", type(e).__name__)
                 self.settings.remove('tg_bot_token')
 
         if not self.update_checker.check_deno_installed():
@@ -2360,7 +2362,8 @@ class MainWindow(QMainWindow):
         else:
             kb = curr_speed / 1024.0
             text = f"{int(kb)} КБ/с"
-        self.btn_quick_speed.setText(text)
+        self.btn_quick_speed.setToolTip(self.translator.translate('speed_quick_menu') + " · " + text)
+        self.btn_quick_speed.setText("∞" if curr_speed <= 0 and self.width() < 1060 else text)
         self.btn_quick_speed.setIcon(FluentIcon.SPEED_HIGH)
 
     def update_disk_space(self):
@@ -2382,6 +2385,8 @@ class MainWindow(QMainWindow):
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
+        if hasattr(self, 'btn_quick_speed'):
+            self.update_quick_speed_display()
         if hasattr(self, 'drag_overlay') and self.drag_overlay and self.centralWidget():
             self.drag_overlay.setGeometry(self.centralWidget().rect())
 

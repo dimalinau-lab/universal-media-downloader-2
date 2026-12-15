@@ -29,7 +29,7 @@ class AudioConvertDialog(QDialog):
         self.out_path = ""
 
         self.setWindowTitle(self.translator.translate('audio_tool_title', "Извлечение аудио"))
-        self.setFixedSize(480, 325)
+        self.setMinimumSize(480, 325)
         self.initUI()
 
     def initUI(self):
@@ -44,6 +44,7 @@ class AudioConvertDialog(QDialog):
 
         title = StrongBodyLabel(filename)
         title.setWordWrap(True)
+        title.setMaximumWidth(440)
         title.setStyleSheet("font-size: 15px; font-weight: 600;")
         header_layout.addWidget(title)
 
@@ -170,6 +171,10 @@ class AudioConvertDialog(QDialog):
         if not out_name:
             out_name = os.path.splitext(os.path.basename(self.filepath))[0]
 
+        if out_name in (".", "..") or any(c in out_name for c in '/\\:*?"<>|'):
+            QMessageBox.warning(self, self.translator.translate("error"),
+                                self.translator.translate("audio_invalid_name"))
+            return
         dir_path = os.path.dirname(self.filepath)
         self.out_path = os.path.join(dir_path, f"{out_name}.{ext}")
 
@@ -189,12 +194,15 @@ class AudioConvertDialog(QDialog):
             '-fflags', '+genpts+discardcorrupt',
             '-xerror',
             '-i', self.filepath,
-            '-vn'
+            '-map', '0:a:0', '-vn'
         ]
 
         if filters:
             cmd.extend(['-af', ','.join(filters)])
 
+        # loudnorm can output 192 kHz, outside the usable Vorbis bitrate range.
+        if do_norm or ext == 'ogg':
+            cmd.extend(['-ar', '48000'])
         if ext == 'mp3':
             cmd.extend(['-c:a', 'libmp3lame', '-b:a', bitrate])
         elif ext == 'm4a':
@@ -204,8 +212,11 @@ class AudioConvertDialog(QDialog):
         elif ext == 'wav':
             cmd.extend(['-c:a', 'pcm_s16le'])
         elif ext == 'ogg':
-            cmd.extend(['-c:a', 'libvorbis', '-b:a', bitrate])
+            cmd.extend(['-c:a', 'libvorbis', '-ac', '2', '-b:a', bitrate])
         elif ext == 'opus':
+            # libopus caps a single channel at 256 kbit/s.
+            if bitrate == '320k':
+                cmd.extend(['-ac', '2'])
             cmd.extend(['-c:a', 'libopus', '-b:a', bitrate])
 
         cmd.append(self.out_path)
@@ -214,12 +225,13 @@ class AudioConvertDialog(QDialog):
         self.btn_convert.setEnabled(False)
         self.btn_cancel.setEnabled(False)
 
-        worker = AudioConvertWorker(cmd, self.out_path)
+        worker = AudioConvertWorker(cmd, self.out_path, keep_existing=True)
         worker.signals.finished.connect(self._on_finished)
         worker.signals.error.connect(self._on_error)
         QThreadPool.globalInstance().start(worker)
 
     def _on_finished(self, out_path: str):
+        self.out_path = out_path
         size_mb = os.path.getsize(out_path) / (1024 * 1024) if os.path.exists(out_path) else 0
         QMessageBox.information(
             self,
@@ -232,6 +244,8 @@ class AudioConvertDialog(QDialog):
         self.accept()
 
     def _on_error(self, err: str):
+        if "matches no streams" in err.lower() or "does not contain any stream" in err.lower():
+            err = self.translator.translate("audio_no_stream")
         QMessageBox.critical(
             self,
             self.translator.translate('error', "Ошибка"),

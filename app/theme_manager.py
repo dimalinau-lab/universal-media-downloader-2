@@ -43,6 +43,9 @@ class ThemeManager:
             if hasattr(self.window, '_files_page') and self.window._files_page:
                 if hasattr(self.window._files_page, 'update_theme_icons'):
                     self.window._files_page.update_theme_icons(want_dark)
+            if hasattr(self.window, '_telegram_page') and self.window._telegram_page:
+                if hasattr(self.window._telegram_page, 'update_theme_icons'):
+                    self.window._telegram_page.update_theme_icons(want_dark)
             if hasattr(self.window, 'update_download_items_theme_icons'):
                 self.window.update_download_items_theme_icons(want_dark)
             if hasattr(self.window, '_settings_page') and self.window._settings_page:
@@ -374,6 +377,7 @@ class ThemeManager:
                 border: none;
             }
         """
+        ThemeManager._dark_qss_cache += _files_style(True) + _telegram_style(True)
         return ThemeManager._dark_qss_cache
 
     def get_light_theme(self):
@@ -696,4 +700,242 @@ class ThemeManager:
                 border: none;
             }
         """
+        ThemeManager._light_qss_cache += _files_style(False) + _telegram_style(False)
         return ThemeManager._light_qss_cache
+
+def _files_style(dark):
+    ink = "255,255,255" if dark else "0,0,0"
+    muted = "#b3b3b3" if dark else "#606060"
+    accent = "#64adff" if dark else "#005fb8"
+    danger = "239,68,68" if dark else "220,38,38"
+    green = "16,185,129" if dark else "16,124,65"
+    return f"""
+    #FileMasterRow, #FileGridCard, #FileInspectorCard {{
+        background: {'#272727' if dark else '#ffffff'};
+        border: 1px solid rgba({ink},{0.08 if dark else 0.06}); border-radius: 8px;
+    }}
+    #FileMasterRow:hover, #FileGridCard:hover {{ border-color: rgba({ink},0.16); }}
+    #FileMasterRow[selected="true"], #FileGridCard[selected="true"] {{
+        background: rgba(0,95,184,0.07); border-color: rgba(0,95,184,0.4);
+    }}
+    #FileMasterRow[active="true"], #FileGridCard[active="true"] {{
+        background: rgba(0,95,184,{0.12 if dark else 0.08});
+        border: 1px solid rgba(0,95,184,{0.65 if dark else 0.55});
+        border-left: 3px solid #005fb8;
+    }}
+    #FileSpecsGrid, #FileSegment, #QuickPlayBtn, #FileTool {{
+        background: rgba({ink},{0.03 if dark else 0.025});
+        border: 1px solid rgba({ink},0.08); border-radius: 6px;
+    }}
+    #FileSegment, #QuickPlayBtn, #FileTool, #InspectorDangerBtn {{
+        color: {'white' if dark else '#202020'}; font-size: 12px; font-weight: 600;
+        padding: 2px 4px;
+    }}
+    #FileSegment:hover, #QuickPlayBtn:hover, #FileTool:hover {{ background: rgba({ink},0.1); }}
+    #FileTool:disabled {{ color: rgba({ink},0.35); }}
+    #FileSegment:checked {{ background: #005fb8; color: white; border-color: #177bcf; }}
+    #FileMasterRow[active="true"] #QuickPlayBtn {{
+        border-color: rgba(0,95,184,0.65); background: rgba(0,95,184,0.18);
+    }}
+    #FileBatchBar {{
+        background: rgba(0,95,184,{0.14 if dark else 0.09});
+        border: 1px solid rgba(0,95,184,{0.4 if dark else 0.32}); border-radius: 8px;
+    }}
+    #InspectorDangerBtn {{
+        color: rgb({danger}); background: rgba({danger},{0.12 if dark else 0.08});
+        border: 1px solid rgba({danger},0.28); border-radius: 6px;
+    }}
+    #InspectorDangerBtn:hover {{ background: rgba({danger},0.21); }}
+    #InspectorDangerBtn:disabled {{ color: {muted}; background: transparent; }}
+    #FileName {{ font-size: 13px; font-weight: 600; }}
+    #InspectorName {{ font-size: 14px; font-weight: 600; }}
+    #FileMuted, #FilePath {{ color: {muted}; font-size: 11px; background: transparent; border: none; text-align: left; }}
+    #FilePath:hover {{ color: {accent}; }}
+    #FileValue, #FileSize {{ font-weight: 600; font-size: 12px; }}
+    #FileSize {{ color: {accent}; }}
+    #BadgeAudio, #BadgeExt, QLabel#BadgeQuality, #FileDuration {{
+        font-size: 11px; font-weight: 600; border-radius: 6px; padding: 0 5px;
+    }}
+    #BadgeAudio {{ color: rgb({green}); background: rgba({green},0.15); border: 1px solid rgba({green},0.3); }}
+    #BadgeExt {{ color: {muted}; background: rgba({ink},0.06); border: 1px solid rgba({ink},0.1); }}
+    QLabel#BadgeQuality {{ color: {accent}; background: rgba(0,95,184,0.16); border: 1px solid rgba(0,95,184,0.4); }}
+    #FileDuration {{ color: white; background: rgba(0,0,0,0.78); }}
+    #MediaThumb {{ background: {'#18212d' if dark else '#e4eef9'}; border-radius: 6px; color: {accent}; font-size: 28px; }}
+    #PreviewPlay {{ background: rgba(0,95,184,0.92); border: 1px solid #529add; border-radius: 19px; }}
+    #PreviewPlay:hover {{ background: #167bd9; }}
+    #FileSplitter::handle {{ background: transparent; }}
+    #FileSplitter::handle:hover {{ background: rgba(0,95,184,0.18); }}
+    #FileScroll, #FileScroll > QWidget {{ background: transparent; border: none; }}
+    #FileScroll QScrollBar:vertical, #DownloadsList[library="true"] QScrollBar:vertical {{
+        background: transparent; width: 9px; margin: 0;
+    }}
+    #FileScroll QScrollBar::handle:vertical, #DownloadsList[library="true"] QScrollBar::handle:vertical {{
+        background: rgba({ink},0.32); border-radius: 2px; min-height: 25px; margin: 0 2px;
+    }}
+    #FileScroll QScrollBar::add-line:vertical, #FileScroll QScrollBar::sub-line:vertical,
+    #DownloadsList[library="true"] QScrollBar::add-line:vertical, #DownloadsList[library="true"] QScrollBar::sub-line:vertical {{ height: 0; }}
+    #FileScroll QScrollBar::add-page:vertical, #FileScroll QScrollBar::sub-page:vertical,
+    #DownloadsList[library="true"] QScrollBar::add-page:vertical, #DownloadsList[library="true"] QScrollBar::sub-page:vertical {{ background: transparent; }}
+    #GridQuality, #GridPlay {{ background: rgba(0,0,0,0.76); color: white; border-radius: 5px; }}
+    #GridQuality {{ padding: 1px 5px; font-size: 11px; font-weight: 600; }}
+    #GridCheck, #RowCheck {{ spacing: 0; padding: 2px; }}
+    #GridCheck::indicator, #RowCheck::indicator {{
+        width: 15px; height: 15px; border: 1px solid #898989; border-radius: 4px;
+        background: {'#303030' if dark else '#fdfdfd'};
+    }}
+    #GridCheck::indicator:checked, #RowCheck::indicator:checked {{
+        background: #005fb8; border-color: #318ee4; image: url(:/qfluentwidgets/images/icons/Accept_white.svg);
+    }}
+    """
+
+
+def _telegram_style(dark: bool) -> str:
+    ink = "255,255,255" if dark else "0,0,0"
+    muted = "#a0a0a0" if dark else "#606060"
+    accent = "#64adff" if dark else "#005fb8"
+    danger = "239,68,68" if dark else "220,38,38"
+    green = "16,185,129" if dark else "16,124,65"
+    surface = "#272727" if dark else "#ffffff"
+    log_bg = "#1b1b1b" if dark else "#f6f6f6"
+    log_fg = "#dcdcdc" if dark else "#242424"
+    return f"""
+    #TelegramCard, #TelegramInspectorCard {{
+        background: {surface};
+        border: 1px solid rgba({ink},{0.08 if dark else 0.06});
+        border-radius: 8px;
+    }}
+    #TelegramInsetBox, #TelegramStepsStrip {{
+        background: rgba({ink},{0.03 if dark else 0.025});
+        border: 1px solid rgba({ink},0.07);
+        border-radius: 6px;
+    }}
+    #TelegramLogView {{
+        background: {log_bg};
+        color: {log_fg};
+        border: 1px solid rgba({ink},0.08);
+        border-radius: 6px;
+        font-family: 'Cascadia Mono', Consolas, monospace;
+        font-size: 12px;
+        padding: 8px;
+    }}
+    #TelegramIconBadge, #TelegramSwitchIcon {{
+        background: rgba({ink},0.05);
+        border: 1px solid rgba({ink},0.08);
+        border-radius: 6px;
+    }}
+    #TelegramStatusOnline {{
+        background: rgba({green},0.14);
+        border: 1px solid rgba({green},0.34);
+        border-radius: 6px;
+    }}
+    #TelegramStatusOnline QLabel {{
+        color: rgb({green});
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    #TelegramStatusOffline {{
+        background: rgba({danger},0.14);
+        border: 1px solid rgba({danger},0.32);
+        border-radius: 6px;
+    }}
+    #TelegramStatusOffline QLabel {{
+        color: rgb({danger});
+        font-size: 12px;
+        font-weight: 600;
+    }}
+    #TelegramPinCode {{
+        color: {accent};
+        font-family: 'Cascadia Mono', Consolas, monospace;
+        font-size: 19px;
+        font-weight: 700;
+        letter-spacing: 2px;
+    }}
+    #TelegramChatIdPill {{
+        color: rgb({green});
+        background: rgba({green},0.13);
+        border: 1px solid rgba({green},0.3);
+        border-radius: 6px;
+        padding: 3px 9px;
+        font-family: 'Cascadia Mono', Consolas, monospace;
+        font-size: 13px;
+        font-weight: 600;
+    }}
+    #TelegramChatIdUnbound, #TelegramMuted {{
+        color: {muted};
+        font-size: 12px;
+    }}
+    #TelegramCardTitle {{
+        font-size: 14px;
+        font-weight: 600;
+    }}
+    #TelegramSwitchTitle {{
+        font-size: 13px;
+        font-weight: 500;
+    }}
+    #TelegramBadgeHint {{
+        color: {accent};
+        background: rgba(0,95,184,{0.18 if dark else 0.10});
+        border: 1px solid rgba(0,95,184,0.38);
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 600;
+    }}
+    #TelegramBadgeMuted {{
+        color: {muted};
+        background: rgba({ink},0.05);
+        border: 1px solid rgba({ink},0.09);
+        border-radius: 6px;
+        padding: 2px 8px;
+        font-size: 11px;
+        font-weight: 500;
+    }}
+    #TelegramStepNum {{
+        color: {accent};
+        background: rgba(0,95,184,{0.22 if dark else 0.12});
+        border-radius: 9px;
+        font-size: 11px;
+        font-weight: 700;
+    }}
+    #TelegramCmdChip {{
+        color: {accent};
+        background: rgba(0,95,184,{0.18 if dark else 0.10});
+        border: 1px solid rgba(0,95,184,0.38);
+        border-radius: 5px;
+        padding: 2px 8px;
+        font-family: 'Cascadia Mono', Consolas, monospace;
+        font-size: 11.5px;
+        font-weight: 600;
+        text-align: center;
+    }}
+    #TelegramCmdChip:hover {{
+        background: rgba(0,95,184,{0.28 if dark else 0.18});
+        border-color: rgba(0,95,184,0.65);
+    }}
+    #TelegramDangerBtn {{
+        color: rgb({danger});
+        background: rgba({danger},{0.12 if dark else 0.08});
+        border: 1px solid rgba({danger},0.28);
+        border-radius: 6px;
+        padding: 0 10px;
+        font-size: 12.5px;
+        font-weight: 500;
+    }}
+    #TelegramDangerBtn:hover {{
+        background: rgba({danger},0.21);
+    }}
+    #TelegramDangerBtn:disabled {{
+        color: {muted};
+        background: transparent;
+        border-color: rgba({ink},0.08);
+    }}
+    #TelegramDivider {{
+        background: rgba({ink},0.07);
+        max-height: 1px;
+        min-height: 1px;
+        border: none;
+    }}
+    #TelegramSplitter::handle {{ background: transparent; }}
+    #TelegramSplitter::handle:hover {{ background: rgba(0,95,184,0.18); }}
+    #TelegramScroll, #TelegramScroll > QWidget {{ background: transparent; border: none; }}
+    """

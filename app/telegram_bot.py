@@ -8,6 +8,8 @@ import logging
 import html
 import uuid
 import secrets
+from collections import deque
+from datetime import datetime
 
 class _LazyTelebot:
     _module = None
@@ -51,6 +53,17 @@ class BotSignals(QObject):
     url_received = pyqtSignal(object)
     dispatch_main = pyqtSignal(object, tuple)
     admin_paired = pyqtSignal(str)
+    event_logged = pyqtSignal(str, str, str)
+
+
+def sanitize_bot_event_text(text: str, token: str | None = None) -> str:
+    """Маскирует токен Telegram-бота в строках журнала событий."""
+    cleaned = str(text or '').replace('\r', ' ').replace('\n', ' ').strip()
+    if token:
+        cleaned = cleaned.replace(str(token), '<TOKEN>')
+    cleaned = re.sub(r'bot\d+:[A-Za-z0-9_-]{10,}', 'bot<TOKEN>', cleaned)
+    cleaned = re.sub(r'\b\d{6,12}:[A-Za-z0-9_-]{20,}\b', '<TOKEN>', cleaned)
+    return cleaned
 
 
 class TelegramBotManager:
@@ -85,6 +98,33 @@ class TelegramBotManager:
         self._whitelist_users = [w.strip() for w in whitelist_raw.split(',') if w.strip() and w.strip() != 'None']
         self._silent_mode = bool(self.settings.value('tg_silent_mode', False, type=bool))
         self._speed_limit = int(self.settings.value('speed_limit', 0, type=int) or 0)
+        self._event_log: deque[tuple[str, str, str]] = deque(maxlen=50)
+        self._event_lock = threading.Lock()
+
+    @property
+    def is_running(self):
+        return self._is_running
+
+    def record_event(self, tag: str, message: str) -> tuple[str, str, str]:
+        ts = datetime.now().strftime('%H:%M:%S')
+        safe_tag = sanitize_bot_event_text(tag or 'INFO', self.current_token).upper()[:12]
+        safe_msg = sanitize_bot_event_text(message, getattr(self, 'current_token', None))
+        entry = (ts, safe_tag, safe_msg)
+        with self._event_lock:
+            self._event_log.append(entry)
+        try:
+            self.signals.event_logged.emit(*entry)
+        except Exception:
+            pass
+        return entry
+
+    def get_recent_events(self) -> list[tuple[str, str, str]]:
+        with self._event_lock:
+            return list(self._event_log)
+
+    def clear_event_log(self) -> None:
+        with self._event_lock:
+            self._event_log.clear()
 
     def _run_on_main_thread(self, fn, args):
         try:
@@ -150,6 +190,7 @@ class TelegramBotManager:
         pin = f"{secrets.randbelow(900000) + 100000}"
         self._current_pin = pin
         self._save_setting('tg_auth_pin', pin)
+        self.record_event('PIN', 'tg_evt_pin')
         return pin
 
     def is_admin(self, chat_id, user_id=None) -> bool:
@@ -195,21 +236,26 @@ class TelegramBotManager:
             self._admin_chat_id = c_str
             self._save_setting('tg_admin_chat_id', c_str)
             logger.info(f"[TelegramBot] Администратор успешно привязан: chat_id={c_str}")
+            self.record_event('AUTH', f'tg_evt_paired {c_str}')
             self.signals.admin_paired.emit(c_str)
         else:
             if c_str != self._admin_chat_id and c_str not in self._whitelist_users:
                 self._whitelist_users.append(c_str)
                 self._save_setting('tg_whitelist_users', ','.join(self._whitelist_users))
                 logger.info(f"[TelegramBot] Пользователь добавлен в белый список: chat_id={c_str}")
+                self.record_event('AUTH', f'tg_evt_added {c_str}')
         self.last_chat_id = chat_id
 
     def unbind_admin(self):
         self._admin_chat_id = ""
+        self.last_chat_id = None
+        self._tracked_tasks.clear()
         self._whitelist_users = []
         self._remove_setting('tg_admin_chat_id')
         self._remove_setting('tg_whitelist_users')
         new_pin = self.generate_new_pin()
         logger.info("[TelegramBot] Привязка аккаунтов сброшена.")
+        self.record_event('AUTH', 'tg_evt_unbound')
         self.signals.admin_paired.emit("")
         return new_pin
 
@@ -222,12 +268,12 @@ class TelegramBotManager:
         if self._is_running:
             self.stop_bot()
 
-        self.current_token = token
         self._bot_username = None
         import telebot as _tb
         _tb.apihelper.CONNECT_TIMEOUT = 15
         _tb.apihelper.READ_TIMEOUT = 45
         self.bot = _tb.TeleBot(token)
+        self.current_token = token
         self._is_running = True
 
         saved_chat_id = self.settings.value('tg_admin_chat_id', None)
@@ -316,6 +362,7 @@ class TelegramBotManager:
                     if self._bot_username:
                         raw_cmd = raw_cmd.replace('@' + self._bot_username, '')
                 arg = cmd_parts[1].strip() if len(cmd_parts) > 1 else ""
+                self.record_event('CMD', f'tg_evt_cmd {raw_cmd}')
                 self._dispatch_command(message, raw_cmd, arg)
                 return
 
@@ -323,9 +370,11 @@ class TelegramBotManager:
             urls = re.findall(r'https?://[^\s<>"]+', text)
             if urls:
                 if len(urls) == 1:
+                    self.record_event('URL', 'tg_evt_urls 1')
                     self.signals.url_received.emit(urls[0])
                     self.bot.reply_to(message, "🔍 <b>Ссылка получена.</b> Выполняется анализ потоков...", parse_mode='HTML')
                 else:
+                    self.record_event('URL', f'tg_evt_urls {len(urls)}')
                     self.signals.url_received.emit(urls)
                     self.bot.reply_to(message, f"📥 <b>Пакетное добавление:</b> получено {len(urls)} ссылок. Все задачи поставлены в очередь.", parse_mode='HTML')
             else:
@@ -368,6 +417,7 @@ class TelegramBotManager:
 
         self._sender_thread = threading.Thread(target=self._send_loop, daemon=True)
         self._sender_thread.start()
+        self.record_event('ONLINE', 'tg_evt_online')
 
     # ------------------ ДИСПЕТЧЕРИЗАЦИЯ КОМАНД ------------------
 
@@ -1475,15 +1525,20 @@ class TelegramBotManager:
     # ------------------ СЛУЖЕБНЫЕ МЕТОДЫ ОТПРАВКИ ------------------
 
     def send_test_message(self):
-        if not self.bot or not self._is_running:
+        bot, target, token = self.bot, self.last_chat_id, self.current_token
+        if not bot or not self._is_running:
             return False, "Бот не запущен."
-        if not self.last_chat_id:
+        if not target:
+            self.record_event('WARN', 'tg_evt_no_chat')
             return False, "Сначала напишите боту в Telegram, чтобы привязать чат!"
         try:
-            self.bot.send_message(self.last_chat_id, "Проверка связи: всё работает отлично! Бот готов к приему ссылок.", timeout=5)
+            bot.send_message(target, "Проверка связи: всё работает отлично! Бот готов к приему ссылок.", timeout=5)
+            self.record_event('TEST', 'tg_evt_test')
             return True, "Тестовое сообщение отправлено в Telegram!"
         except Exception as e:
-            return False, f"Ошибка отправки: {e}"
+            error = sanitize_bot_event_text(str(e), token)
+            self.record_event('WARN', f'tg_evt_error {error}')
+            return False, error
 
     def send_message(self, text, chat_id=None, reply_markup=None):
         target_chat_id = chat_id or self.last_chat_id
@@ -1554,6 +1609,7 @@ class TelegramBotManager:
                 time.sleep(3)
 
     def stop_bot(self):
+        was_running = bool(self._is_running or self.bot)
         self._is_running = False
         for srv in list(self._wifi_servers):
             try:
@@ -1569,3 +1625,5 @@ class TelegramBotManager:
         self.bot = None
         self.current_token = None
         self._bot_username = None
+        if was_running:
+            self.record_event('OFFLINE', 'tg_evt_offline')

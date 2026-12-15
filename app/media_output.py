@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from PyQt6.QtCore import QObject, QRunnable, pyqtSignal
 
 
-def run_ffmpeg(cmd, output, *, timeout=None, should_publish=None):
+def run_ffmpeg(cmd, output, *, timeout=None, should_publish=None, keep_existing=False):
     """Publish only this invocation's successful output on the same filesystem."""
     target = Path(output).absolute()
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".umd-") as folder:
@@ -25,6 +25,21 @@ def run_ffmpeg(cmd, output, *, timeout=None, should_publish=None):
         if not staged.is_file() or not staged.stat().st_size:
             raise RuntimeError("FFmpeg: 0 B")
         if should_publish is None or should_publish():
+            if keep_existing:
+                # A second export can finish while the same target is being encoded.
+                # Publish without replacing a previous result, even in that race.
+                candidate = target
+                number = 1
+                while True:
+                    try:
+                        if os.name == 'nt':
+                            os.rename(staged, candidate)
+                        else:
+                            os.link(staged, candidate)
+                        return str(candidate)
+                    except FileExistsError:
+                        number += 1
+                        candidate = target.with_name(f"{target.stem} ({number}){target.suffix}")
             os.replace(staged, target)
 
 
@@ -34,19 +49,20 @@ class MediaSignals(QObject):
 
 
 class MediaWorker(QRunnable):
-    def __init__(self, cmd, out_path):
+    def __init__(self, cmd, out_path, *, keep_existing=False):
         super().__init__()
         self.cmd = cmd
+        self.keep_existing = keep_existing
         self.out_path = out_path
         self.signals = MediaSignals()
 
     def run(self):
         try:
-            run_ffmpeg(self.cmd, self.out_path)
+            result = run_ffmpeg(self.cmd, self.out_path, keep_existing=self.keep_existing)
         except Exception as exc:
             self.signals.error.emit(str(exc))
         else:
-            self.signals.finished.emit(str(self.out_path))
+            self.signals.finished.emit(result or str(self.out_path))
 
 
 def url_height(url):

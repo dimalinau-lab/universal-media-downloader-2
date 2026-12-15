@@ -1,5 +1,6 @@
 import os
 import json
+import math
 import subprocess
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QWidget,
@@ -10,6 +11,19 @@ from qfluentwidgets import (
     PrimaryPushButton, PushButton, FluentIcon,
     InfoBar, InfoBarPosition, SingleDirectionScrollArea
 )
+
+
+def _number(value):
+    """FFprobe sometimes omits a field or reports N/A for a stream."""
+    try:
+        number = float(value)
+    except (ValueError, TypeError):
+        return 0
+    return number if math.isfinite(number) and number >= 0 else 0
+
+
+def _is_video_stream(stream):
+    return stream.get("codec_type") == "video" and not stream.get("disposition", {}).get("attached_pic")
 
 
 class FFprobeSignals(QObject):
@@ -28,7 +42,7 @@ class FFprobeWorker(QRunnable):
         try:
             cmd = [
                 self.ffprobe_path,
-                '-v', 'quiet',
+                '-v', 'error',
                 '-print_format', 'json',
                 '-show_format',
                 '-show_streams',
@@ -40,7 +54,7 @@ class FFprobeWorker(QRunnable):
                 data = json.loads(res.stdout)
                 self.signals.data_ready.emit(data)
             else:
-                self.signals.error.emit(res.stderr or "FFprobe вернул пустой результат")
+                self.signals.error.emit(res.stderr or "")
         except Exception as e:
             self.signals.error.emit(str(e))
 
@@ -70,13 +84,13 @@ class MediaInfoDialog(QDialog):
         # Шапка файла
         filename = os.path.basename(self.filepath)
         header_title = QLabel(filename)
-        header_title.setStyleSheet("font-size: 15px; font-weight: 600; color: #ffffff; padding: 2px 0;")
+        header_title.setStyleSheet("font-size: 15px; font-weight: 600; padding: 2px 0;")
         header_title.setWordWrap(True)
         self.layout.addWidget(header_title)
 
         self.lbl_path = QLabel(self.filepath)
         self.lbl_path.setWordWrap(True)
-        self.lbl_path.setStyleSheet("color: #888888; font-size: 12px; padding: 0;")
+        self.lbl_path.setStyleSheet("font-size: 12px; padding: 0;")
         self.lbl_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         self.layout.addWidget(self.lbl_path)
 
@@ -147,7 +161,7 @@ class MediaInfoDialog(QDialog):
         fmt = data.get('format', {})
         streams = data.get('streams', [])
 
-        video_stream = next((s for s in streams if s.get('codec_type') == 'video'), None)
+        video_stream = next((s for s in streams if _is_video_stream(s)), None)
         audio_stream = next((s for s in streams if s.get('codec_type') == 'audio'), None)
 
         row = 0
@@ -162,28 +176,30 @@ class MediaInfoDialog(QDialog):
         def add_row(k: str, v: str):
             nonlocal row
             k_lbl = QLabel(k + ":")
-            k_lbl.setStyleSheet("color: #aaaaaa; font-size: 13px; padding: 4px 0; min-height: 24px;")
+            k_lbl.setStyleSheet("font-size: 13px; padding: 4px 0; min-height: 24px;")
             v_lbl = QLabel(v)
             v_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            v_lbl.setStyleSheet("color: #f0f0f0; font-size: 13px; font-weight: 500; padding: 4px 0; min-height: 24px;")
+            v_lbl.setStyleSheet("font-size: 13px; font-weight: 500; padding: 4px 0; min-height: 24px;")
             self.grid_layout.addWidget(k_lbl, row, 0)
             self.grid_layout.addWidget(v_lbl, row, 1)
             row += 1
 
         add_section(self.translator.translate('general_info', "Общие сведения"))
-        size_bytes = int(fmt.get('size', 0))
+        tr = self.translator.translate
+        mb = tr("files_units").split()[2]
+        size_bytes = int(_number(fmt.get('size')))
         size_mb = size_bytes / (1024 * 1024)
-        add_row(self.translator.translate('file_size', "Размер"), f"{size_mb:.2f} МБ ({size_bytes:,} байт)")
+        add_row(self.translator.translate('file_size', "Размер"), f"{size_mb:.2f} {mb} ({size_bytes:,} {tr('probe_bytes')})")
 
-        dur_sec = float(fmt.get('duration', 0))
+        dur_sec = _number(fmt.get('duration'))
         m, s = divmod(int(dur_sec), 60)
         h, m = divmod(m, 60)
         dur_str = f"{h:02d}:{m:02d}:{s:02d}" if h > 0 else f"{m:02d}:{s:02d}"
-        add_row(self.translator.translate('duration', "Длительность"), f"{dur_str} ({dur_sec:.1f} сек)")
+        add_row(self.translator.translate('duration', "Длительность"), f"{dur_str} ({dur_sec:.3f} {tr('probe_seconds')})")
 
-        bitrate = int(fmt.get('bit_rate', 0))
+        bitrate = int(_number(fmt.get('bit_rate')))
         if bitrate > 0:
-            add_row(self.translator.translate('bitrate', "Общий битрейт"), f"{bitrate // 1000} кбит/с")
+            add_row(self.translator.translate('bitrate', "Общий битрейт"), f"{bitrate // 1000} {tr('files_kbps')}")
 
         fmt_name = fmt.get('format_long_name', fmt.get('format_name', ''))
         add_row(self.translator.translate('container', "Контейнер"), fmt_name)
@@ -205,13 +221,13 @@ class MediaInfoDialog(QDialog):
             try:
                 num, den = map(int, r_frame.split('/'))
                 fps = num / den if den != 0 else 0
-                add_row(self.translator.translate('fps', "Частота кадров"), f"{fps:.2f} кадр/с")
+                add_row(self.translator.translate('fps', "Частота кадров"), f"{fps:.2f} {tr('probe_fps')}")
             except Exception:
                 pass
 
-            v_bitrate = int(video_stream.get('bit_rate', 0))
+            v_bitrate = int(_number(video_stream.get('bit_rate')))
             if v_bitrate > 0:
-                add_row(self.translator.translate('video_bitrate', "Битрейт видео"), f"{v_bitrate // 1000} кбит/с")
+                add_row(self.translator.translate('video_bitrate', "Битрейт видео"), f"{v_bitrate // 1000} {tr('files_kbps')}")
 
             pix_fmt = video_stream.get('pix_fmt', '')
             if pix_fmt:
@@ -229,36 +245,38 @@ class MediaInfoDialog(QDialog):
 
             sample_rate = audio_stream.get('sample_rate', 0)
             if sample_rate:
-                add_row(self.translator.translate('sample_rate', "Частота дискретизации"), f"{sample_rate} Гц")
+                add_row(self.translator.translate('sample_rate', "Частота дискретизации"), f"{sample_rate} {tr('probe_hz')}")
 
-            a_bitrate = int(audio_stream.get('bit_rate', 0))
+            a_bitrate = int(_number(audio_stream.get('bit_rate')))
             if a_bitrate > 0:
-                add_row(self.translator.translate('audio_bitrate', "Битрейт аудио"), f"{a_bitrate // 1000} кбит/с")
+                add_row(self.translator.translate('audio_bitrate', "Битрейт аудио"), f"{a_bitrate // 1000} {tr('files_kbps')}")
 
         self.grid_layout.setRowStretch(row, 1)
 
     def _on_error(self, err_msg: str):
+        err_msg = err_msg or self.translator.translate("probe_error")
         self.lbl_status.setText(f"{self.translator.translate('error', 'Ошибка')}:\n{err_msg}")
         self.lbl_status.setStyleSheet("color: #d32f2f; font-size: 13px;")
 
     def _copy_to_clipboard(self):
         if not self.raw_data:
             return
-        report = []
-        filename = os.path.basename(self.filepath)
-        report.append(f"Файл: {filename}")
-        report.append(f"Путь: {self.filepath}")
-
+        tr = self.translator.translate
         fmt = self.raw_data.get('format', {})
-        report.append(f"Размер: {int(fmt.get('size', 0)) / (1024*1024):.2f} МБ")
-        report.append(f"Длительность: {float(fmt.get('duration', 0)):.1f} сек")
-
-        for s in self.raw_data.get('streams', []):
-            ctype = s.get('codec_type')
-            if ctype == 'video':
-                report.append(f"Видео: {s.get('codec_name')} | {s.get('width')}x{s.get('height')} | FPS: {s.get('r_frame_rate')}")
-            elif ctype == 'audio':
-                report.append(f"Аудио: {s.get('codec_name')} | {s.get('channels')} ch | {s.get('sample_rate')} Hz")
+        report = [
+            f"{tr('probe_file')}: {os.path.basename(self.filepath)}",
+            f"{tr('probe_path')}: {self.filepath}",
+            f"{tr('file_size')}: {_number(fmt.get('size')) / 1048576:.2f} {tr('files_units').split()[2]}",
+            f"{tr('duration')}: {_number(fmt.get('duration')):.3f} {tr('probe_seconds')}",
+        ]
+        for stream in self.raw_data.get('streams', []):
+            codec = stream.get('codec_name', '—')
+            if _is_video_stream(stream):
+                report.append(f"{tr('video_stream')}: {codec} | {stream.get('width')}x{stream.get('height')} "
+                              f"| {tr('fps')}: {stream.get('r_frame_rate', '—')}")
+            elif stream.get('codec_type') == 'audio':
+                report.append(f"{tr('audio_stream')}: {codec} | {tr('channels')}: {stream.get('channels', '—')} "
+                              f"| {stream.get('sample_rate', '—')} {tr('probe_hz')}")
 
         text = "\n".join(report)
         QApplication.clipboard().setText(text)

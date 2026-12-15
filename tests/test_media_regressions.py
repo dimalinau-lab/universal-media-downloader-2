@@ -202,3 +202,18 @@ def test_failed_in_place_trim_retains_original_and_neighbors(tmp_path):
     assert run.call_count == 2
     assert original.read_bytes() == b"original"
     assert neighbor.read_bytes() == b"previous"
+
+
+
+@pytest.mark.parametrize("template,source,mime,expected", [
+    ("film.%(ext)s", "film.WEBM?x=.mp4", None, "film.webm"),
+    ("film", "film.mkv", "application/octet-stream", "film.mkv"),
+    ("film.mp4", "film.mp4", "video/webm; codecs=vp8", "film.webm"),
+    ("film", "video", "video/quicktime", "film.mov"),
+    ("film", "film.ts", "video/mp2t", "film.ts"),
+    ("film", "film.avi", None, "film.avi"),
+    ("film", "film.exe", "application/octet-stream", "film.mp4"),
+    ("film.mkv", "video", None, "film.mkv"),
+])
+def test_direct_container_extension(template, source, mime, expected):
+    assert DownloadWorker._direct_output_path(template, "https://example.org/" + source, mime) == expected

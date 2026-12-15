@@ -115,6 +115,9 @@ coverage.xml
 browser_profile/
 browser_profile/get_site_code.py
 
+# Local desktop application registration
+/umd-google-desktop.json
+
 # Tests & diagrams
 test/
 docs/diagrams/

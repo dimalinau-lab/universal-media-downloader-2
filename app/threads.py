@@ -1435,6 +1435,23 @@ class DownloadWorker(QRunnable):
         else:
             raise Exception("Сбой скачивания: Файл пуст или yt-dlp не смог обработать поток.")
 
+    @staticmethod
+    def _direct_output_path(template, url, content_type):
+        containers = {
+            "video/mp4": ".mp4", "video/webm": ".webm", "video/x-matroska": ".mkv",
+            "video/quicktime": ".mov", "video/x-msvideo": ".avi", "video/mp2t": ".ts",
+        }
+        mime = (content_type or "").partition(";")[0].strip().lower()
+        suffix = os.path.splitext(urlparse(url).path)[1].lower()
+        stem = template.removesuffix(".%(ext)s")
+        base, existing = os.path.splitext(stem)
+        if existing.lower() in containers.values():
+            stem = base
+        else:
+            existing = ""
+        fallback = suffix if suffix in containers.values() else existing or ".mp4"
+        return stem + containers.get(mime, fallback)
+
     def _download_direct_stream(self, _save_path, out_template, referer_url):
         self.task.is_stream_mode = False
         headers = {
@@ -1443,10 +1460,6 @@ class DownloadWorker(QRunnable):
             'Referer': referer_url,
             'Origin': referer_url.rstrip('/')
         }
-        raw_target = out_template.replace('.%(ext)s', '.mp4') if '.%(ext)s' in out_template else out_template
-        target_path = raw_target if raw_target.endswith(('.mp4', '.mkv', '.webm')) else f"{raw_target}.mp4"
-        part_path = target_path + '.part'
-
         from requests.adapters import HTTPAdapter
         session = requests.Session()
         session.trust_env = False
@@ -1476,6 +1489,10 @@ class DownloadWorker(QRunnable):
                         break
 
         r.raise_for_status()
+
+        # These downloads copy bytes directly, without remuxing.
+        target_path = self._direct_output_path(out_template, self.task.url, r.headers.get("Content-Type"))
+        part_path = target_path + ".part"
 
         cl = r.headers.get('Content-Length')
         total_bytes = int(cl) if cl and cl.isdigit() else 0

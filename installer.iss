@@ -1,6 +1,6 @@
-; Inno Setup Script for Universal Media Downloader v3.5.4
+; Inno Setup Script for Universal Media Downloader v3.5.5
 #define MyAppName "Universal Media Downloader"
-#define MyAppVersion "3.5.4"
+#define MyAppVersion "3.5.5"
 #define MyAppPublisher "Magerko & MrPablo"
 #define MyAppURL "https://github.com/dimalinau-lab/universal-media-downloader-2"
 #define MyAppExeName "Windows3.3.UMD.exe"
@@ -35,7 +35,7 @@ CloseApplicationsFilter=*.exe,Windows*.UMD.exe,Universal_Media_Downloader*.exe
 
 ; Output
 OutputDir={#ProjectDir}\output
-OutputBaseFilename=Universal_Media_Downloader_v3.5.4_Setup
+OutputBaseFilename=Universal_Media_Downloader_v3.5.5_Setup
 SetupIconFile={#ProjectDir}\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 

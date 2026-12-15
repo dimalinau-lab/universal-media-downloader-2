@@ -13,6 +13,8 @@ from qfluentwidgets import (SwitchButton, ComboBox, SpinBox, DoubleSpinBox, Radi
                              PushButton, BodyLabel, SubtitleLabel, FluentIcon,
                              SingleDirectionScrollArea, IconWidget, LineEdit)
 from .translation import Translator
+from .file_status import FileStatusLabel
+from .default_browser import DefaultBrowserRow
 from .theme_manager import ThemeManager
 from .ui_components import AccordionSectionCard
 
@@ -908,6 +910,9 @@ class SettingsTab(QWidget):
         co_layout.setContentsMargins(16, 0, 0, 0)
         co_layout.setSpacing(10)
 
+        self.default_browser = DefaultBrowserRow(self.translator)
+        co_layout.addWidget(self.default_browser)
+
         # Браузер куки
         browser_opt_layout = QHBoxLayout()
         self.rb_cookie_browser = RadioButton()
@@ -962,6 +967,8 @@ class SettingsTab(QWidget):
         file_opt_layout.addWidget(self.cookies_lbl, 1)
         file_opt_layout.addWidget(self.cookies_btn)
         co_layout.addLayout(file_opt_layout)
+        self.cookie_file_status = FileStatusLabel(self.translator)
+        co_layout.addWidget(self.cookie_file_status)
 
         v_layout.addWidget(self.cookies_options_widget)
         layout.addWidget(self.accordion_sections['cookies'])
@@ -1358,6 +1365,8 @@ class SettingsTab(QWidget):
         combo.addItem(self.translator.translate(key), userData=value)
 
     def update_translations(self):
+        self.default_browser.render()
+        self.cookie_file_status.refresh()
         self.sniffer_timeout_spin.setSuffix(self.translator.translate("settings_seconds_unit"))
         for switch in self.findChildren(SwitchButton):
             switch.setOnText(self.translator.translate("on"))
@@ -1757,7 +1766,9 @@ class SettingsTab(QWidget):
 
     def update_cookie_widgets_state(self):
         use_cookies = self.cookies_checkbox.isChecked()
-        self.cookies_options_widget.setEnabled(use_cookies)
+        self.cookies_options_widget.setVisible(use_cookies)
+        show_file = use_cookies and self.rb_cookie_file.isChecked()
+        self.cookie_file_status.set_path(self.settings.value("cookies_path", "") if show_file else "")
         if use_cookies:
             is_file = self.rb_cookie_file.isChecked()
             self.rb_cookie_file.setEnabled(True)
@@ -1871,6 +1882,7 @@ class SettingsTab(QWidget):
         if file_path:
             self.cookies_lbl.setText(f'<a href="file:///{file_path}">{file_path}</a>')
             self.settings.setValue('cookies_path', file_path)
+            self.update_cookie_widgets_state()
             self.settings.sync()
 
     def set_combo_by_data(self, combo, data):
@@ -1939,10 +1951,12 @@ class SettingsTab(QWidget):
         if 'cookies' in sections and hasattr(self, 'cookies_checkbox'):
             on = self.cookies_checkbox.isChecked()
             browser = self.cookie_browser_combo.currentData() if hasattr(self, 'cookie_browser_combo') else 'none'
-            if on and browser and browser != 'none':
-                sections['cookies'].set_summary(str(browser).capitalize())
-            else:
-                sections['cookies'].set_summary('')
+            source = ""
+            if on and self.rb_cookie_file.isChecked():
+                source = self.translator.translate("cookie_file")
+            elif on and browser and browser != 'none':
+                source = str(browser).capitalize()
+            sections['cookies'].set_summary(source)
             badge_text = self.translator.translate(
                 'settings_summary_on' if on else 'settings_summary_off',
                 'Включено' if on else 'Отключено',
