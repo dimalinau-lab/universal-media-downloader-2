@@ -544,6 +544,8 @@
   "live_capture_failed": "FFmpeg could not record the stream. Check whether it is live.",
   "error_bad_media_request": "The server rejected the video request. Check the link.",
   "error_ip_denied": "The service restricted access from this IP address.",
+  "error_media_deleted": "The video has been removed from the platform.",
+  "error_media_parse": "Could not read video data. Check for yt-dlp updates.",
   "error_empty_media": "No media data returned. Check whether the post is available.",
   "error_post_without_video": "No video found in this post."
 }

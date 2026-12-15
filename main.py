@@ -44,47 +44,15 @@ if sys.platform == 'win32':
     except Exception:
         pass
 
-# Очистка резервных копий и устаревших файлов после обновления (atomic swap / portable / inno)
+# Only the single-file updater owns this exact backup. The installer also
+# supplies a second executable name for existing shortcuts.
 if getattr(sys, 'frozen', False):
     try:
-        current_exe = sys.executable
-        base_dir = os.path.dirname(os.path.abspath(current_exe))
-        current_name = os.path.basename(current_exe).lower()
-
-        # 1. Удаление .old от исполняемого файла
-        old_exe = current_exe + ".old"
-        if os.path.exists(old_exe):
-            try:
-                os.remove(old_exe)
-            except Exception:
-                pass
-
-        # 2. Удаление резервной директории зависимостей _internal.old
-        old_internal = os.path.join(base_dir, "_internal.old")
-        if os.path.exists(old_internal):
-            import shutil
-            shutil.rmtree(old_internal, ignore_errors=True)
-
-        # 3. Удаление устаревших версионированных исполняемых файлов (Windows3.*.exe)
-        for fname in os.listdir(base_dir):
-            fl = fname.lower()
-            if fl.endswith('.old') and fl != os.path.basename(old_exe).lower():
-                try:
-                    fp = os.path.join(base_dir, fname)
-                    if os.path.isfile(fp):
-                        os.remove(fp)
-                    elif os.path.isdir(fp):
-                        import shutil
-                        shutil.rmtree(fp, ignore_errors=True)
-                except Exception:
-                    pass
-            elif fl.startswith('windows3.') and fl.endswith('.exe') and fl != current_name:
-                try:
-                    os.remove(os.path.join(base_dir, fname))
-                except Exception:
-                    pass
-    except Exception:
+        os.remove(sys.executable + ".old")
+    except FileNotFoundError:
         pass
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Cannot remove updater backup: %s", exc)
 
 
 # Обеспечиваем корректную работу UTF-8 в консоли Windows

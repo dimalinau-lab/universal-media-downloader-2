@@ -261,8 +261,8 @@ class TestLocalizationAndVersionConsistency(unittest.TestCase):
         }
         self.assertTrue(required_keys.issubset(locales["ru"]))
 
-    def test_version_consistency_v353(self):
-        self.assertEqual(APP_VERSION, "3.5.3")
+    def test_version_consistency_v354(self):
+        self.assertEqual(APP_VERSION, "3.5.4")
         iss_text = (Path(__file__).resolve().parent.parent / "installer.iss").read_text(encoding="utf-8")
-        self.assertIn('#define MyAppVersion "3.5.3"', iss_text)
-        self.assertIn("Universal_Media_Downloader_v3.5.3_Setup", iss_text)
+        self.assertIn('#define MyAppVersion "3.5.4"', iss_text)
+        self.assertIn("Universal_Media_Downloader_v3.5.4_Setup", iss_text)

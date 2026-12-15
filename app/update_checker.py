@@ -123,7 +123,9 @@ def apply_installer_update(installer_path: str) -> bool:
             installer_path,
             "/SILENT",
             "/CLOSEAPPLICATIONS",
-            "/RESTARTAPPLICATIONS",
+            "/NORESTART",
+            "/NORESTARTAPPLICATIONS",
+            "/UMDUPDATE=1",
             f"/DIR={base_dir}",
         ]
         subprocess.Popen(cmd)
@@ -144,10 +146,15 @@ def build_onedir_updater_script(
     launch_args: list[str] | None = None,
 ) -> str:
     """Генерирует Windows .cmd-скрипт, обновляющий onedir-сборку после выхода текущего процесса."""
-    args_str = " ".join(f'"{a}"' for a in (launch_args or []))
+    # Percent signs in a batch file are expanded even in quoted Windows paths.
+    source_dir, target_dir, launch_exe = (
+        path.replace("%", "%%") for path in (source_dir, target_dir, launch_exe)
+    )
+    args_str = " ".join(f'"{a.replace("%", "%%")}"' for a in (launch_args or []))
     return (
         "@echo off\r\n"
-        "setlocal\r\n"
+        "chcp 65001 >NUL\r\n"
+        "setlocal DisableDelayedExpansion\r\n"
         f'set "PID={int(pid)}"\r\n'
         f'set "SRC={source_dir}"\r\n'
         f'set "DST={target_dir}"\r\n'
@@ -158,9 +165,10 @@ def build_onedir_updater_script(
         "    timeout /t 1 /nobreak >NUL\r\n"
         "    goto wait_loop\r\n"
         ")\r\n"
-        'robocopy "%SRC%" "%DST%" /E /IS /IT /R:5 /W:1 /XD data logs updates downloads >NUL\r\n'
+        'robocopy "%SRC%" "%DST%" /E /IS /IT /R:5 /W:1 /XD data logs updates downloads browser_profile >NUL\r\n'
+        'if errorlevel 8 exit /b 1\r\n'
         'rmdir /S /Q "%SRC%" >NUL 2>&1\r\n'
-        f'start "" "%EXE%" {args_str}\r\n'
+        f'start "" /D "%DST%" "%EXE%" {args_str}\r\n'
         'del "%~f0"\r\n'
     )
 
@@ -195,6 +203,7 @@ def apply_portable_update(new_file_path: str) -> bool:
         return True
 
     old_exe = ""
+    staging_dir = None
     try:
         current_exe = sys.executable
         base_dir = os.path.dirname(os.path.abspath(current_exe))
@@ -204,41 +213,41 @@ def apply_portable_update(new_file_path: str) -> bool:
             staging_dir = tempfile.mkdtemp(prefix="umd_update_")
             with zipfile.ZipFile(new_file_path, 'r') as zf:
                 _safe_extract_zip(zf, staging_dir)
-            extracted_exes = []
-            for root, _, files in os.walk(staging_dir):
-                for f in files:
-                    if f.lower().endswith('.exe') and 'unins' not in f.lower():
-                        extracted_exes.append(os.path.join(root, f))
-            if extracted_exes:
-                new_exe = extracted_exes[0]
-                new_dir = os.path.dirname(new_exe)
-                internal_src = os.path.join(new_dir, '_internal')
-                if os.path.isdir(internal_src) or is_onedir:
-                    # Переименовываем/подготавливаем exe под текущее имя, если в архиве оно отличается
-                    target_exe_in_stage = os.path.join(new_dir, os.path.basename(current_exe))
-                    if os.path.abspath(new_exe).lower() != os.path.abspath(target_exe_in_stage).lower():
-                        try:
-                            shutil.copy2(new_exe, target_exe_in_stage)
-                        except Exception:
-                            pass
-                    script_text = build_onedir_updater_script(
-                        pid=os.getpid(),
-                        source_dir=new_dir,
-                        target_dir=base_dir,
-                        launch_exe=current_exe,
-                        launch_args=sys.argv[1:],
-                    )
-                    fd, script_path = tempfile.mkstemp(prefix="umd_updater_", suffix=".cmd")
-                    with os.fdopen(fd, 'w', encoding='utf-8') as sf:
-                        sf.write(script_text)
-                    flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
-                    subprocess.Popen(['cmd.exe', '/c', script_path], creationflags=flags)
-                    app = QApplication.instance()
-                    if app:
-                        app.quit()
-                    return True
-                new_file_path = new_exe
-
+            # A portable ZIP contains one application executable at the root.
+            # Nested executables (FFmpeg, Playwright, etc.) are dependencies.
+            new_dir = staging_dir
+            extracted_exes = [
+                entry.path for entry in os.scandir(new_dir)
+                if entry.is_file() and entry.name.lower().endswith('.exe')
+                and not entry.name.lower().startswith('unins')
+            ]
+            if len(extracted_exes) != 1:
+                raise ValueError("Expected a single application executable at the ZIP root")
+            new_exe = extracted_exes[0]
+            internal_src = os.path.join(new_dir, '_internal')
+            if is_onedir and not os.path.isdir(internal_src):
+                raise ValueError("Portable archive is missing _internal")
+            if os.path.isdir(internal_src):
+                target_exe_in_stage = os.path.join(new_dir, os.path.basename(current_exe))
+                if os.path.normcase(new_exe) != os.path.normcase(target_exe_in_stage):
+                    os.replace(new_exe, target_exe_in_stage)
+                script_text = build_onedir_updater_script(
+                    pid=os.getpid(),
+                    source_dir=new_dir,
+                    target_dir=base_dir,
+                    launch_exe=current_exe,
+                    launch_args=sys.argv[1:],
+                )
+                fd, script_path = tempfile.mkstemp(prefix="umd_updater_", suffix=".cmd")
+                with os.fdopen(fd, 'w', encoding='utf-8', newline='') as sf:
+                    sf.write(script_text)
+                flags = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+                subprocess.Popen(['cmd.exe', '/c', script_path], creationflags=flags)
+                app = QApplication.instance()
+                if app:
+                    app.quit()
+                return True
+            new_file_path = new_exe
         old_exe = current_exe + ".old"
         if os.path.exists(old_exe):
             try:
@@ -254,6 +263,8 @@ def apply_portable_update(new_file_path: str) -> bool:
             app.quit()
         return True
     except Exception as e:
+        if staging_dir:
+            shutil.rmtree(staging_dir, ignore_errors=True)
         logger.error(f"Ошибка atomic swap для портативной версии: {e}")
         if old_exe and os.path.exists(old_exe) and not os.path.exists(current_exe):
             try:
@@ -387,6 +398,7 @@ class CheckAllUpdatesWorker(QRunnable):
                 'User-Agent': f'UniversalMediaDownloader/{APP_VERSION}'
             }
             resp = requests.get(GITHUB_API_URL, headers=headers, timeout=12)
+            resp.raise_for_status()
             if resp.status_code == 200:
                 data = resp.json()
                 tag = data.get('tag_name', '').lstrip('v')
@@ -398,9 +410,11 @@ class CheckAllUpdatesWorker(QRunnable):
 
                     for asset in assets:
                         name = asset.get('name', '').lower()
-                        if 'setup' in name or 'installer' in name:
+                        if name.endswith('.exe') and ('setup' in name or 'installer' in name):
                             installer_asset = asset
-                        elif (name.endswith('.exe') or name.endswith('.zip')) and 'unins' not in name:
+                        elif name.endswith('.zip') and 'portable' in name:
+                            portable_asset = asset
+                        elif name.endswith('.exe') and 'portable' in name and not portable_asset:
                             portable_asset = asset
                         elif 'sha256' in name and name.endswith('.txt'):
                             sums_asset = asset
@@ -749,8 +763,6 @@ class ModernUpdateDialog(QDialog):
             return
 
         asset = self.app_update['installer_asset'] if self.is_installer else self.app_update['portable_asset']
-        if not asset:
-            asset = self.app_update['installer_asset'] or self.app_update['portable_asset']
 
         if not asset:
             QMessageBox.warning(self, "Ошибка", "В релизе на GitHub не найден подходящий исполняемый файл.")
@@ -794,10 +806,7 @@ class ModernUpdateDialog(QDialog):
             return
 
         downloaded_file = result_path_or_msg
-        file_lower = downloaded_file.lower()
-        is_setup = 'setup' in file_lower or 'installer' in file_lower
-
-        if self.is_installer or is_setup:
+        if self.is_installer:
             # Запуск инсталлятора
             res = QMessageBox.question(
                 self, "Готово к установке",
@@ -805,8 +814,10 @@ class ModernUpdateDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             if res == QMessageBox.StandardButton.Yes:
-                self.accept()
-                apply_installer_update(downloaded_file)
+                if apply_installer_update(downloaded_file):
+                    self.accept()
+                else:
+                    QMessageBox.critical(self, "Ошибка обновления", "Не удалось запустить обновление. Приложение осталось открытым.")
         else:
             # Запуск atomic swap для portable
             res = QMessageBox.question(
@@ -815,8 +826,10 @@ class ModernUpdateDialog(QDialog):
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
             )
             if res == QMessageBox.StandardButton.Yes:
-                self.accept()
-                apply_portable_update(downloaded_file)
+                if apply_portable_update(downloaded_file):
+                    self.accept()
+                else:
+                    QMessageBox.critical(self, "Ошибка обновления", "Не удалось запустить обновление. Приложение осталось открытым.")
 
     def _start_ytdlp_update(self):
         """Запуск автономного обновления ядра yt-dlp."""

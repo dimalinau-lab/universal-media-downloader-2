@@ -1,6 +1,6 @@
-; Inno Setup Script for Universal Media Downloader v3.5.3
+; Inno Setup Script for Universal Media Downloader v3.5.4
 #define MyAppName "Universal Media Downloader"
-#define MyAppVersion "3.5.3"
+#define MyAppVersion "3.5.4"
 #define MyAppPublisher "Magerko & MrPablo"
 #define MyAppURL "https://github.com/dimalinau-lab/universal-media-downloader-2"
 #define MyAppExeName "Windows3.3.UMD.exe"
@@ -35,7 +35,7 @@ CloseApplicationsFilter=*.exe,Windows*.UMD.exe,Universal_Media_Downloader*.exe
 
 ; Output
 OutputDir={#ProjectDir}\output
-OutputBaseFilename=Universal_Media_Downloader_v3.5.3_Setup
+OutputBaseFilename=Universal_Media_Downloader_v3.5.4_Setup
 SetupIconFile={#ProjectDir}\assets\icon.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 
@@ -60,20 +60,6 @@ Name: "ukrainian"; MessagesFile: "compiler:Languages\Ukrainian.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
-[InstallDelete]
-; Удаление устаревших версионированных исполняемых файлов из папки приложения
-Type: files; Name: "{app}\Windows*.UMD.exe"
-Type: files; Name: "{app}\Windows*.exe"
-Type: files; Name: "{app}\*.old"
-Type: filesandordirs; Name: "{app}\_internal.old"
-; Удаление устаревших ярлыков с рабочего стола и меню Пуск перед созданием новых
-Type: files; Name: "{autodesktop}\Windows*.lnk"
-Type: files; Name: "{autodesktop}\{#MyAppName}*.lnk"
-Type: files; Name: "{commondesktop}\Windows*.lnk"
-Type: files; Name: "{commondesktop}\{#MyAppName}*.lnk"
-Type: files; Name: "{group}\Windows*.lnk"
-Type: files; Name: "{group}\{#MyAppName}*.lnk"
-
 [Files]
 ; Основной постоянный исполняемый файл
 Source: "{#DistDir}\Windows3.3.UMD.exe"; DestDir: "{app}"; DestName: "{#MyAppExeName}"; Flags: ignoreversion
@@ -94,3 +80,28 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; WorkingDi
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent runascurrentuser
+Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Flags: nowait runasoriginaluser; Check: IsAppUpdate
+
+[Code]
+// The 3.5.3 updater supplies both switches and an explicit destination.
+function LegacyUpdateRequested: Boolean;
+var
+  I: Integer;
+  HasClose, HasRestart, HasDir: Boolean;
+begin
+  HasClose := False;
+  HasRestart := False;
+  HasDir := False;
+  for I := 1 to ParamCount do
+  begin
+    if CompareText(ParamStr(I), '/CLOSEAPPLICATIONS') = 0 then HasClose := True;
+    if CompareText(ParamStr(I), '/RESTARTAPPLICATIONS') = 0 then HasRestart := True;
+    if CompareText(Copy(ParamStr(I), 1, 5), '/DIR=') = 0 then HasDir := True;
+  end;
+  Result := HasClose and HasRestart and HasDir;
+end;
+
+function IsAppUpdate: Boolean;
+begin
+  Result := WizardSilent and ((ExpandConstant('{param:UMDUPDATE|0}') = '1') or LegacyUpdateRequested);
+end;
